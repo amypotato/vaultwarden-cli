@@ -2543,40 +2543,6 @@ fn run_with_decrypted_outputs(
     })
 }
 
-// ── Session-state helpers (used by tests, kept for backwards compat) ────────
-
-#[cfg(test)]
-fn lock_loaded_config(config: &Config) -> Result<()> {
-    config.delete_saved_keys()?;
-    println!("Vault locked.");
-    Ok(())
-}
-
-#[cfg(test)]
-fn ensure_unlocked(config: &Config) -> Result<()> {
-    if config.crypto_keys.is_none() {
-        anyhow::bail!("Vault is locked. Please run 'vaultwarden-cli unlock' first.");
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-fn logout_loaded_config(mut config: Config) -> Result<()> {
-    if !config.is_logged_in() {
-        println!("Not currently logged in.");
-        return Ok(());
-    }
-
-    // Delete stored client secret
-    if let Some(client_id) = &config.client_id {
-        config::delete_client_secret(client_id)?;
-    }
-
-    config.clear()?;
-    println!("Logged out successfully.");
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3787,38 +3753,6 @@ mod tests {
         }
     }
 
-    // Tests for ensure_unlocked helper
-    mod ensure_unlocked_tests {
-        use super::*;
-
-        #[test]
-        fn test_ensure_unlocked_with_keys() {
-            let config = Config {
-                crypto_keys: Some(CryptoKeys::from_key_bytes([0u8; 32], [0u8; 32])),
-                ..Default::default()
-            };
-
-            let result = ensure_unlocked(&config);
-            assert!(result.is_ok());
-        }
-
-        #[test]
-        fn test_ensure_unlocked_without_keys() -> anyhow::Result<()> {
-            let config = Config::default();
-
-            let result = ensure_unlocked(&config);
-            assert!(result.is_err());
-            assert!(
-                result
-                    .err()
-                    .context("expected error")?
-                    .to_string()
-                    .contains("locked")
-            );
-            Ok(())
-        }
-    }
-
     // Tests for status, lock, and logout commands
     mod command_state_tests {
         use super::*;
@@ -3940,8 +3874,11 @@ mod tests {
                 ..Default::default()
             };
 
+            let temp_dir = tempfile::tempdir()?;
+            let _dir = set_temp_config_dir(&temp_dir);
+            config.save()?;
             let err = anyhow::Context::context(
-                lock_loaded_config(&config).err(),
+                lock().err(),
                 "lock should report keyring delete failure",
             )?;
 
@@ -4011,8 +3948,7 @@ mod tests {
             anyhow::Context::context(config.save(), "unwrap")?;
             anyhow::Context::context(config.save_keys(), "unwrap")?;
 
-            let result = logout_loaded_config(anyhow::Context::context(Config::load(), "unwrap")?);
-            assert!(result.is_ok());
+            logout()?;
 
             let loaded = anyhow::Context::context(Config::load(), "unwrap")?;
             assert!(loaded.server.is_none());
@@ -4045,8 +3981,11 @@ mod tests {
                 ..Default::default()
             };
 
+            let temp_dir = tempfile::tempdir()?;
+            let _dir = set_temp_config_dir(&temp_dir);
+            config.save()?;
             let err = anyhow::Context::context(
-                logout_loaded_config(config).err(),
+                logout().err(),
                 "logout should report client secret delete failure",
             )?;
 

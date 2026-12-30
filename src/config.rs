@@ -2404,17 +2404,12 @@ mod tests {
                 CryptoKeys::from_key_bytes([0u8; 32], [0u8; 32]),
             );
 
-            // Manually clear fields (simulating clear() behavior without file ops)
-            config.access_token = None;
-            config.refresh_token = None;
-            config.token_expiry = None;
-            config.crypto_keys = None;
-            config.encrypted_key = None;
-            config.encrypted_private_key = None;
-            config.org_keys.clear();
-            config.org_crypto_keys.clear();
+            let _mock = MockKeyring::install()?;
+            let temp = TempDir::new()?;
+            let mut config = config.with_config_dir(temp.path());
+            config.save()?;
+            config.clear()?;
 
-            // These should be cleared
             assert!(config.access_token.is_none());
             assert!(config.refresh_token.is_none());
             assert!(config.token_expiry.is_none());
@@ -2424,9 +2419,8 @@ mod tests {
             assert!(config.org_keys.is_empty());
             assert!(config.org_crypto_keys.is_empty());
 
-            // Server and client_id should remain (for re-login)
-            assert!(config.server.is_some());
-            assert!(config.client_id.is_some());
+            assert!(config.server.is_none());
+            assert!(config.client_id.is_none());
             Ok(())
         }
 
