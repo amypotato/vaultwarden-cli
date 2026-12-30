@@ -6,9 +6,7 @@
 use anyhow::{Context, Result};
 use regex::Regex;
 use std::collections::{BTreeSet, HashMap};
-use std::fs;
-#[cfg(unix)]
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, IsTerminal, Write};
 use std::process::{Command, ExitStatus};
 use std::str::FromStr;
