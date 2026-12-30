@@ -347,7 +347,7 @@ fn current_login(config: &Config) -> Result<Config> {
 ///
 /// Returns an error if not logged in or saved keys cannot be removed.
 pub fn lock() -> Result<Session<LoggedInLocked>> {
-    let guard = SessionLock::blocking(&Config::token_refresh_lock_path()?)?;
+    let guard = SessionLock::for_sync_call(&Config::token_refresh_lock_path()?)?;
     let mut session = Config::load_auth_session()?;
     session.config.session_revision = guard.invalidate()?;
     // Even an unavailable token must not prevent clearing the active keys.
@@ -364,7 +364,7 @@ pub fn lock() -> Result<Session<LoggedInLocked>> {
 /// Returns an error if the session cannot be loaded, the stored client
 /// secret cannot be deleted, or the config cannot be cleared.
 pub fn logout() -> Result<Session<LoggedOut>> {
-    let guard = SessionLock::blocking(&Config::token_refresh_lock_path()?)?;
+    let guard = SessionLock::for_sync_call(&Config::token_refresh_lock_path()?)?;
     let session = Config::load_auth_session()?;
     let mut config = session.config;
     // Try logging out - if not logged in, just return success

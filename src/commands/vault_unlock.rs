@@ -40,7 +40,7 @@ pub fn disable_touch_id() -> Result<()> {
     anyhow::bail!("Touch ID requires macOS");
     #[cfg(target_os = "macos")]
     {
-        let guard = SessionLock::blocking(&Config::token_refresh_lock_path()?)?;
+        let guard = SessionLock::for_sync_call(&Config::token_refresh_lock_path()?)?;
         let config = Config::load_auth_session()?.config;
         anyhow::ensure!(config.client_id.is_some(), "Not logged in.");
         guard.invalidate()?;

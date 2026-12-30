@@ -430,7 +430,7 @@ impl Session<LoggedInUnlocked> {
     /// Returns an error if the saved keys cannot be deleted.
     pub fn lock(self) -> Result<Session<LoggedInLocked>> {
         let mut config = self.config;
-        let guard = SessionLock::blocking(&config.token_refresh_lock_file_path()?)?;
+        let guard = SessionLock::for_sync_call(&config.token_refresh_lock_file_path()?)?;
         config.session_revision = guard.invalidate()?;
         config.delete_saved_keys()?;
         config.crypto_keys = None;
@@ -1239,7 +1239,7 @@ impl Config {
     /// Returns an error if the saved keys or tokens cannot be deleted, or the
     /// config cannot be saved.
     pub fn clear(&mut self) -> Result<()> {
-        let guard = SessionLock::blocking(&self.token_refresh_lock_file_path()?)?;
+        let guard = SessionLock::for_sync_call(&self.token_refresh_lock_file_path()?)?;
         self.clear_locked(&guard)
     }
 
