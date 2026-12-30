@@ -19,6 +19,7 @@ pub use credentials::{
 };
 mod session;
 mod session_lock;
+pub use session_lock::SessionRevision;
 mod vault_binding;
 pub use session::{LoggedInLocked, LoggedInUnlocked, LoggedOut, Session, SessionState};
 pub(crate) use session_lock::SessionLock;
@@ -322,7 +323,7 @@ pub struct Config {
     /// Snapshot taken before reading credentials, used to reject stale session writes.
     #[serde(skip)]
     #[doc(hidden)]
-    pub session_revision: u64,
+    pub session_revision: SessionRevision,
 }
 
 impl std::fmt::Debug for Config {

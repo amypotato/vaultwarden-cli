@@ -9,15 +9,31 @@ use tokio::runtime::{Handle, RuntimeFlavor};
 
 const REVISION: &str = "session-revision";
 
-fn read_revision(path: &Path) -> Result<u64> {
+/// Generation of the persisted session, independent of token refresh.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SessionRevision(u64);
+
+impl SessionRevision {
+    fn next(self) -> Result<Self> {
+        self.0
+            .checked_add(1)
+            .map(Self)
+            .context("Session revision exhausted")
+    }
+}
+
+fn read_revision(path: &Path) -> Result<SessionRevision> {
     match fs::read_to_string(path) {
-        Ok(value) => value.parse().context("Invalid session revision"),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Ok(value) => value
+            .parse()
+            .map(SessionRevision)
+            .context("Invalid session revision"),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(SessionRevision::default()),
         Err(err) => Err(err).context("Failed to read session revision"),
     }
 }
 
-pub(super) fn revision(dir: &Path) -> Result<u64> {
+pub(super) fn revision(dir: &Path) -> Result<SessionRevision> {
     read_revision(&dir.join(REVISION))
 }
 
@@ -84,11 +100,9 @@ impl SessionLock {
 
     // This counter survives logout and never rewrites credentials. A prompt
     // started before a lock or account change must not restore session keys.
-    pub fn invalidate(&self) -> Result<u64> {
-        let next = read_revision(&self.revision_path)?
-            .checked_add(1)
-            .context("Session revision exhausted")?;
-        write_secure(&self.revision_path, next.to_string())?;
+    pub fn invalidate(&self) -> Result<SessionRevision> {
+        let next = read_revision(&self.revision_path)?.next()?;
+        write_secure(&self.revision_path, next.0.to_string())?;
         Ok(next)
     }
 }
@@ -96,6 +110,19 @@ impl SessionLock {
 #[cfg(test)]
 mod token_refresh_lock_tests {
     use super::*;
+
+    #[test]
+    fn invalid_or_exhausted_revision_cannot_wrap() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let guard = SessionLock::for_sync_call(&temp.path().join("lock"))?;
+        assert_eq!(revision(temp.path())?, SessionRevision::default());
+        for value in ["invalid".to_owned(), u64::MAX.to_string()] {
+            fs::write(&guard.revision_path, &value)?;
+            assert!(guard.invalidate().is_err());
+            assert_eq!(fs::read_to_string(&guard.revision_path)?, value);
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn sync_cleanup_cannot_block_a_single_threaded_refresh() -> Result<()> {
