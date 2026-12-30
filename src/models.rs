@@ -298,7 +298,7 @@ impl<'de> Deserialize<'de> for UriMatchType {
 }
 
 // OAuth2 Token Response
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct TokenResponse {
     pub access_token: String,
     pub expires_in: i64,
@@ -313,6 +313,14 @@ pub struct TokenResponse {
     pub kdf: Option<KdfType>,
     #[serde(alias = "KdfIterations", alias = "kdfIterations")]
     pub kdf_iterations: Option<u32>,
+}
+
+impl std::fmt::Debug for TokenResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenResponse")
+            .field("expires_in", &self.expires_in)
+            .finish_non_exhaustive()
+    }
 }
 
 // Sync Response - contains all vault data

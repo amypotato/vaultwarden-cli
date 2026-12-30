@@ -455,7 +455,7 @@ impl Session<LoggedInUnlocked> {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default)]
 pub struct Config {
     pub server: Option<String>,
     pub client_id: Option<String>,
@@ -497,6 +497,16 @@ pub struct Config {
     #[serde(skip)]
     #[doc(hidden)]
     pub session_revision: u64,
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("logged_in", &self.is_logged_in())
+            .field("unlocked", &self.is_unlocked())
+            .field("organization_count", &self.org_keys.len())
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

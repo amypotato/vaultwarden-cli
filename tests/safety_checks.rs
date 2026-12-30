@@ -485,3 +485,28 @@ mod interpolation_output_permissions {
         Ok(())
     }
 }
+
+#[test]
+fn authentication_debug_output_omits_credentials() -> anyhow::Result<()> {
+    use vaultwarden_cli::{config::Config, models::TokenResponse};
+
+    let response: TokenResponse = serde_json::from_value(serde_json::json!({
+        "access_token": "fixture-access",
+        "refresh_token": "fixture-refresh",
+        "expires_in": 3600,
+        "token_type": "Bearer",
+        "key": "fixture-key",
+        "privateKey": "fixture-private"
+    }))?;
+    let token_debug = format!("{response:#?}");
+    let config = Config {
+        access_token: Some(response.access_token),
+        refresh_token: response.refresh_token,
+        encrypted_key: response.key,
+        encrypted_private_key: response.private_key,
+        ..Config::default()
+    };
+    assert!(!token_debug.contains("fixture-"));
+    assert!(!format!("{config:?}").contains("fixture-"));
+    Ok(())
+}
