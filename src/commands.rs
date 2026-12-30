@@ -440,17 +440,29 @@ pub async fn unlock_with_method(
 // account under the same file lock as login, logout and token refresh.
 async fn guard_unlock(config: &Config) -> Result<SessionLock> {
     let guard = SessionLock::acquire(config).await?;
+    let current = current_login(config)?;
+    anyhow::ensure!(
+        current.access_token == config.access_token,
+        "Token changed during unlock. Please try again."
+    );
+    Ok(guard)
+}
+
+// Call under SessionLock. Always read credentials from a fresh snapshot so a
+// deleted token cannot survive in the caller's in-memory copy.
+fn current_login(config: &Config) -> Result<Config> {
     let current = config.reload_auth()?;
     anyhow::ensure!(
         current.is_logged_in()
             && current.session_revision == config.session_revision
             && current.client_id == config.client_id
             && current.server == config.server
-            && current.access_token == config.access_token
+            && current.email == config.email
+            && current.kdf_iterations == config.kdf_iterations
             && current.encrypted_key == config.encrypted_key,
-        "Session changed during unlock. Please try again."
+        "Session changed. Please try again."
     );
-    Ok(guard)
+    Ok(current)
 }
 
 #[cfg(target_os = "macos")]
@@ -623,30 +635,31 @@ async fn ensure_valid_token(config: &mut Config, http_policy: HttpPolicy) -> Res
     }
 
     let _lock = SessionLock::acquire(config).await?;
-    config.load_saved_tokens()?;
-
-    if !token_needs_refresh(config)? {
-        return config
-            .access_token
-            .clone()
-            .context("Not logged in. Please run 'vaultwarden-cli login' first.");
+    let mut current = current_login(config)?;
+    if token_needs_refresh(&current)? {
+        let refresh_token = current
+            .refresh_token
+            .take()
+            .context("Token expired. Please login again.")?;
+        let api = ApiClient::from_config_with_flags(&current, http_policy)?;
+        let response = api
+            .refresh_token(&refresh_token)
+            .await
+            .context("Token expired and refresh failed. Please login again.")?;
+        current.token_expiry = Some(token_expiry_from_lifetime(
+            unix_now()?,
+            response.expires_in,
+        )?);
+        current.access_token = Some(response.access_token);
+        current.refresh_token = response.refresh_token;
+        current.save()?;
     }
 
-    let refresh_token = config
-        .refresh_token
-        .take()
-        .context("Token expired. Please login again.")?;
-    let api = ApiClient::from_config_with_flags(config, http_policy)?;
-    let token_response = api
-        .refresh_token(&refresh_token)
-        .await
-        .context("Token expired and refresh failed. Please login again.")?;
-    let new_expiry = token_expiry_from_lifetime(unix_now()?, token_response.expires_in)?;
-    config.access_token = Some(token_response.access_token.clone());
-    config.refresh_token = token_response.refresh_token;
-    config.token_expiry = Some(new_expiry);
-    config.save()?;
-    Ok(token_response.access_token)
+    // Keep the caller's decrypted keys while adopting the latest credentials.
+    config.access_token = current.access_token;
+    config.refresh_token = current.refresh_token;
+    config.token_expiry = current.token_expiry;
+    config.access_token.clone().context("Missing access token")
 }
 
 fn token_needs_refresh(config: &Config) -> Result<bool> {
@@ -7832,6 +7845,51 @@ mod tests {
             Ok(())
         }
 
+        #[tokio::test]
+        async fn refresh_rejects_missing_tokens_logout_and_replaced_login() -> Result<()> {
+            let temp = tempfile::tempdir()?;
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(500))
+                .expect(0)
+                .mount(&server)
+                .await;
+            let mut stale = Config {
+                server: Some(server.uri()),
+                access_token: Some("expired-token".into()),
+                refresh_token: Some("old-refresh".into()),
+                token_expiry: Some(0),
+                ..Config::default()
+            }
+            .with_config_dir(temp.path());
+            stale.save()?;
+            stale.delete_saved_tokens()?;
+            assert!(
+                ensure_valid_token(&mut stale, HttpPolicy::AllowInsecure)
+                    .await
+                    .is_err()
+            );
+
+            stale.save()?;
+            let mut current = Config::load_from_dir(temp.path())?;
+            current.clear()?;
+            assert!(
+                ensure_valid_token(&mut stale, HttpPolicy::AllowInsecure)
+                    .await
+                    .is_err()
+            );
+            assert!(!Config::load_from_dir(temp.path())?.is_logged_in());
+
+            // Even a new login to the very same account has a different revision.
+            stale.save()?;
+            assert!(
+                ensure_valid_token(&mut stale, HttpPolicy::AllowInsecure)
+                    .await
+                    .is_err()
+            );
+            Ok(())
+        }
+
         #[test]
         fn test_ensure_valid_token_errors_when_expired_without_refresh() -> anyhow::Result<()> {
             let _guard = tokio_test::block_on(ENV_LOCK.lock());
@@ -7839,10 +7897,12 @@ mod tests {
             let _config_dir_override = set_temp_config_dir(&temp_dir);
 
             let mut config = Config {
+                server: Some("https://vault.example".into()),
                 access_token: Some("expired-token".to_string()), // secrets-ignore: test fixture
                 token_expiry: Some(0),
                 ..Default::default()
             };
+            config.save()?;
             let err = anyhow::Context::context(
                 tokio_test::block_on(ensure_valid_token(&mut config, HttpPolicy::AllowInsecure))
                     .err(),
@@ -7884,6 +7944,7 @@ mod tests {
                 token_expiry: Some(0),
                 ..Default::default()
             };
+            config.save()?;
 
             let token = anyhow::Context::context(
                 ensure_valid_token(&mut config, HttpPolicy::AllowInsecure) // secrets-ignore: test fixture
@@ -7972,6 +8033,7 @@ mod tests {
                 token_expiry: Some(0),
                 ..Default::default()
             };
+            config.save()?;
 
             let err = anyhow::Context::context(
                 ensure_valid_token(&mut config, HttpPolicy::AllowInsecure)
