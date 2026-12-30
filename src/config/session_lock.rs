@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use fs4::FileExt as Fs4FileExt;
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
-use tokio::runtime::{Handle, RuntimeFlavor};
+use tokio::runtime::Handle;
 
 const REVISION: &str = "session-revision";
 
@@ -51,20 +51,17 @@ impl SessionLock {
     }
 
     pub fn for_sync_call(path: &Path) -> Result<Self> {
-        // A refresh may be waiting for network I/O on this very executor.
-        // Never block its only thread waiting for the refresh to finish.
-        match Handle::try_current().map(|handle| handle.runtime_flavor()) {
-            Ok(RuntimeFlavor::CurrentThread) => {
-                let file = Self::open(path)?;
-                Fs4FileExt::try_lock(&file).context("Session is busy. Please try again.")?;
-                Ok(Self {
-                    _file: file,
-                    revision_path: path.with_file_name(REVISION),
-                })
-            }
-            Ok(_) => tokio::task::block_in_place(|| Self::wait(path)),
-            Err(_) => Self::wait(path),
+        // Even a multi-threaded runtime can poll cleanup and a pending
+        // refresh in the same task (join!). Never block that task.
+        if Handle::try_current().is_err() {
+            return Self::wait(path);
         }
+        let file = Self::open(path)?;
+        Fs4FileExt::try_lock(&file).context("Session is busy. Please try again.")?;
+        Ok(Self {
+            _file: file,
+            revision_path: path.with_file_name(REVISION),
+        })
     }
 
     fn open(path: &Path) -> Result<File> {
@@ -132,6 +129,21 @@ mod token_refresh_lock_tests {
         let path = config.token_refresh_lock_file_path()?;
         assert!(SessionLock::for_sync_call(&path).is_err());
         drop(refresh);
+        drop(SessionLock::for_sync_call(&path)?);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sync_cleanup_cannot_stall_a_joined_refresh() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let config = Config::default().with_config_dir(temp.path());
+        let refresh = SessionLock::acquire(&config).await?;
+        let path = config.token_refresh_lock_file_path()?;
+        let (attempt, ()) = tokio::join!(async { SessionLock::for_sync_call(&path) }, async {
+            tokio::task::yield_now().await;
+            drop(refresh);
+        });
+        assert!(attempt.is_err());
         drop(SessionLock::for_sync_call(&path)?);
         Ok(())
     }
