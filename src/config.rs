@@ -11,6 +11,7 @@ use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use zeroize::Zeroizing;
 
 mod session_lock;
 pub(crate) use session_lock::SessionLock;
@@ -742,15 +743,16 @@ impl Config {
     }
 
     fn key_data_to_keys(data: &KeyData) -> Result<CryptoKeys> {
-        let enc_key: [u8; 32] = BASE64
-            .decode(&data.enc_key)?
-            .try_into()
-            .map_err(|_len| anyhow::anyhow!("enc_key must be exactly 32 bytes"))?;
-        let mac_key: [u8; 32] = BASE64
-            .decode(&data.mac_key)?
-            .try_into()
-            .map_err(|_len| anyhow::anyhow!("mac_key must be exactly 32 bytes"))?;
-        Ok(CryptoKeys::from_key_bytes(enc_key, mac_key))
+        let mut raw = Zeroizing::new([0u8; 64]);
+        anyhow::ensure!(
+            BASE64.decode_slice(&data.enc_key, &mut raw[..32])? == 32,
+            "enc_key must be exactly 32 bytes"
+        );
+        anyhow::ensure!(
+            BASE64.decode_slice(&data.mac_key, &mut raw[32..])? == 32,
+            "mac_key must be exactly 32 bytes"
+        );
+        CryptoKeys::from_symmetric_key(&raw[..])
     }
 
     /// Identify the vault whose keys may be reused across token refreshes.
@@ -772,7 +774,7 @@ impl Config {
         Ok(Sha256::digest(serde_json::to_vec(&identity)?).into())
     }
 
-    fn serialized_keys(&self) -> Result<zeroize::Zeroizing<String>> {
+    fn serialized_keys(&self) -> Result<Zeroizing<String>> {
         let user_keys = self.crypto_keys.as_ref().map(Self::keys_to_key_data);
         let org_keys: HashMap<String, KeyData> = self
             .org_crypto_keys
@@ -785,7 +787,7 @@ impl Config {
             user_keys,
             org_keys,
         };
-        Ok(zeroize::Zeroizing::new(serde_json::to_string(&saved)?))
+        Ok(Zeroizing::new(serde_json::to_string(&saved)?))
     }
 
     /// Biometric sessions must never fall back to plaintext storage.
@@ -907,6 +909,7 @@ impl Config {
         {
             match entry.get_password() {
                 Ok(content) => {
+                    let content = Zeroizing::new(content);
                     // Entry present; it is authoritative. A corrupt entry
                     // is a persistence problem — fail loudly rather than
                     // silently treating the vault as locked.
@@ -944,7 +947,7 @@ impl Config {
                 return Ok(());
             }
             set_secure_file_permissions(&path)?;
-            let content = fs::read_to_string(&path)?;
+            let content = Zeroizing::new(fs::read_to_string(&path)?);
             let saved: SavedKeys = serde_json::from_str(&content)?;
 
             self.restore_keys(saved)?;
@@ -1069,14 +1072,13 @@ impl Config {
         let Some(access_token) = self.access_token.as_ref() else {
             return Ok(()); // nothing to persist
         };
-        let access_token = access_token.clone();
         let saved = SavedTokens {
             vault: Some(self.vault_binding()?),
             access_token,
-            refresh_token: self.refresh_token.clone(),
+            refresh_token: self.refresh_token.as_ref(),
             token_expiry: self.token_expiry,
         };
-        let content = serde_json::to_string(&saved)?;
+        let content = Zeroizing::new(serde_json::to_string(&saved)?);
 
         // Stage 1: determine whether we can attempt the keyring.
         // `client_id` is used as the keyring account discriminator.
@@ -1151,6 +1153,7 @@ impl Config {
         {
             match entry.get_password() {
                 Ok(content) => {
+                    let content = Zeroizing::new(content);
                     let saved: SavedTokens = serde_json::from_str(&content)
                         .with_context(|| "Saved tokens in system keyring are corrupt")?;
                     return self.restore_tokens(saved);
@@ -1175,7 +1178,7 @@ impl Config {
         let path = self.tokens_file_path()?;
         if path.exists() {
             set_secure_file_permissions(&path)?;
-            let content = fs::read_to_string(&path)?;
+            let content = Zeroizing::new(fs::read_to_string(&path)?);
             let saved: SavedTokens = serde_json::from_str(&content)?;
             self.restore_tokens(saved)?;
         }
@@ -1290,10 +1293,10 @@ struct KeyData {
 }
 
 #[derive(Serialize, Deserialize)]
-struct SavedTokens {
+struct SavedTokens<T = String> {
     vault: Option<[u8; 32]>,
-    access_token: String,
-    refresh_token: Option<String>,
+    access_token: T,
+    refresh_token: Option<T>,
     token_expiry: Option<i64>,
 }
 

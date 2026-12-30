@@ -285,9 +285,15 @@ const fn effective_format(
 
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
-    let raw_args: Vec<String> = std::env::args().collect();
-    let raw_strs: Vec<&str> = raw_args.iter().map(String::as_str).collect();
     let cli: Cli = argy::from_env();
+    // Only run needs the original argument boundaries. Avoid a second copy
+    // of passwords and client secrets in authentication commands.
+    let raw_args = if matches!(cli.command, Commands::Run(_)) {
+        std::env::args().collect()
+    } else {
+        Vec::new()
+    };
+    let raw_strs: Vec<&str> = raw_args.iter().map(String::as_str).collect();
     let result = run_cli(cli, &raw_strs).await;
 
     if let Err(e) = &result {
@@ -541,6 +547,7 @@ async fn dispatch_interpolate(
 async fn dispatch_unlock(command: UnlockCommand, opts: &commands::CommandOptions) -> Result<()> {
     use commands::UnlockMethod;
 
+    let password = command.password.map(zeroize::Zeroizing::new);
     let method = match (
         command.enable_touch_id,
         command.disable_touch_id,
@@ -548,10 +555,10 @@ async fn dispatch_unlock(command: UnlockCommand, opts: &commands::CommandOptions
         command.password_prompt,
     ) {
         (false, true, false, false) => return commands::disable_touch_id(),
-        (true, false, false, false) => UnlockMethod::EnableTouchId(command.password),
+        (true, false, false, false) => UnlockMethod::EnableTouchId(password),
         (false, false, true, false) => UnlockMethod::TouchId,
         (false, false, false, true) => UnlockMethod::PasswordPrompt,
-        (false, false, false, false) => UnlockMethod::Auto(command.password),
+        (false, false, false, false) => UnlockMethod::Auto(password),
         _ => anyhow::bail!(
             "Choose only one of --enable-touch-id, --disable-touch-id, --touch-id or --password-prompt"
         ),

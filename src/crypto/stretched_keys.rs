@@ -8,7 +8,7 @@
 use anyhow::Result;
 use hkdf::Hkdf;
 use sha2::Sha256;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::crypto::crypto_keys::CryptoKeys;
 
@@ -61,7 +61,11 @@ impl StretchedKeys {
     /// Returns an error if the symmetric decryption fails, or if the decrypted
     /// key is not 64 bytes long.
     pub fn decrypt_symmetric_key(&self, encrypted_key: &str) -> Result<CryptoKeys> {
-        let decrypted = CryptoKeys::decrypt_with_keys(&self.enc_key, &self.mac_key, encrypted_key)?;
+        let decrypted = Zeroizing::new(CryptoKeys::decrypt_with_keys(
+            &self.enc_key,
+            &self.mac_key,
+            encrypted_key,
+        )?);
         CryptoKeys::from_symmetric_key(&decrypted)
     }
 

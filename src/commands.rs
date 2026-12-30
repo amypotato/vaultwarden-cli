@@ -14,6 +14,7 @@ use std::process::{Command, ExitStatus};
 use std::str::FromStr;
 use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
+use zeroize::Zeroizing;
 
 fn system_time_to_unix_seconds(time: SystemTime) -> Result<i64> {
     let duration = time
@@ -240,12 +241,12 @@ pub async fn login(
     let client_id = client_id
         .or_else(|| config.client_id.take())
         .context("Client ID is required. Use --client-id.")?;
-    let client_secret = match client_secret {
+    let client_secret = Zeroizing::new(match client_secret {
         Some(secret) => secret,
         None => config::server_secret_entry(&server, &client_id)?
             .get_password()
             .context("Client secret is required for this server. Use --client-secret.")?,
-    };
+    });
 
     let api = ApiClient::new_with_flags(&server, opts.allow_insecure_http)?;
 
@@ -337,15 +338,15 @@ pub async fn unlock(
     password: Option<String>,
     opts: &CommandOptions,
 ) -> Result<Session<LoggedInUnlocked>> {
-    unlock_with_method(UnlockMethod::Auto(password), opts).await
+    unlock_with_method(UnlockMethod::Auto(password.map(Zeroizing::new)), opts).await
 }
 
 /// How to obtain the vault key. An explicit password takes priority over
 /// automatic biometric unlock so existing automation stays noninteractive.
 pub enum UnlockMethod {
-    Auto(Option<String>),
+    Auto(Option<Zeroizing<String>>),
     PasswordPrompt,
-    EnableTouchId(Option<String>),
+    EnableTouchId(Option<Zeroizing<String>>),
     TouchId,
 }
 
@@ -483,7 +484,7 @@ fn unlocked_session(config: Config) -> Session<LoggedInUnlocked> {
     }
 }
 
-fn password_unlock(config: &Config, password: Option<String>) -> Result<CryptoKeys> {
+fn password_unlock(config: &Config, password: Option<Zeroizing<String>>) -> Result<CryptoKeys> {
     let email = config
         .email
         .as_ref()
@@ -493,13 +494,13 @@ fn password_unlock(config: &Config, password: Option<String>) -> Result<CryptoKe
         .as_ref()
         .context("Encrypted key not found. Please login again.")?;
     // Get password - either from argument or prompt
-    let password = zeroize::Zeroizing::new(if let Some(p) = password {
+    let password = if let Some(p) = password {
         p
     } else {
         print!("Master password: ");
         io::stdout().flush()?;
-        rpassword::read_password()?
-    });
+        Zeroizing::new(rpassword::read_password()?)
+    };
 
     println!("Deriving key...");
 
