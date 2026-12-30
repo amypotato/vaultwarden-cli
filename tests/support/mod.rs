@@ -138,6 +138,7 @@ impl TestContext {
         // for the binary to find them.
         if let Some(access_token) = &config.access_token {
             let saved = serde_json::json!({
+                "vault": config.vault_binding()?,
                 "access_token": access_token,
                 "refresh_token": config.refresh_token,
                 "token_expiry": config.token_expiry,

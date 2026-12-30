@@ -191,7 +191,10 @@ impl LiveTestEnv {
     /// Returns an error if the timestamp or tokens file cannot be written.
     pub fn restore_session(&self, access_token: &str, refresh_token: Option<&str>) -> Result<()> {
         let expiry = unix_now()? + 3600;
+        let config: vaultwarden_cli::config::Config =
+            serde_json::from_slice(&std::fs::read(self.config_dir.join("config.json"))?)?;
         let tokens_json = json!({
+            "vault": config.vault_binding()?,
             "access_token": access_token,
             "refresh_token": refresh_token,
             "token_expiry": expiry,
@@ -625,9 +628,12 @@ fn write_vault_state(config_dir: &std::path::Path, state: &VaultState<'_>) -> Re
         0o600,
     )?;
 
+    let config: vaultwarden_cli::config::Config =
+        serde_json::from_slice(&std::fs::read(config_dir.join("config.json"))?)?;
     write_json(
         &config_dir.join("tokens.json"),
         &json!({
+            "vault": config.vault_binding()?,
             "access_token": state.tokens.access_token,
             "refresh_token": state.tokens.refresh_token,
             "token_expiry": state.tokens.token_expiry,
@@ -636,8 +642,6 @@ fn write_vault_state(config_dir: &std::path::Path, state: &VaultState<'_>) -> Re
     )?;
 
     // keys.json (vault unlocked by default in provisioned env)
-    let config: vaultwarden_cli::config::Config =
-        serde_json::from_slice(&std::fs::read(config_dir.join("config.json"))?)?;
     write_secret_file(
         &config_dir.join("keys.json"),
         &format!(

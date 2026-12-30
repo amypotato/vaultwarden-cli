@@ -288,7 +288,7 @@ Placeholders use the format `((name.component))` where:
 
 ### Session Management
 
-Saved vault keys are tied to the server, account and encrypted vault key. After upgrading from a version that saved unbound keys, run `unlock` once to start a new session.
+Saved tokens and vault keys are tied to the server, account and encrypted vault key. The CLI only reuses a stored client secret for the same server and client ID. When upgrading from a version that saved unbound credentials, run `login` with your client secret and then `unlock` once.
 
 ```bash
 # Check current status

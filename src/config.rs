@@ -1071,6 +1071,7 @@ impl Config {
         };
         let access_token = access_token.clone();
         let saved = SavedTokens {
+            vault: Some(self.vault_binding()?),
             access_token,
             refresh_token: self.refresh_token.clone(),
             token_expiry: self.token_expiry,
@@ -1152,10 +1153,7 @@ impl Config {
                 Ok(content) => {
                     let saved: SavedTokens = serde_json::from_str(&content)
                         .with_context(|| "Saved tokens in system keyring are corrupt")?;
-                    self.access_token = Some(saved.access_token);
-                    self.refresh_token = saved.refresh_token;
-                    self.token_expiry = saved.token_expiry;
-                    return Ok(());
+                    return self.restore_tokens(saved);
                 }
                 Err(KeyringError::NoEntry) => {
                     // Genuinely absent — fall back to file below.
@@ -1179,10 +1177,19 @@ impl Config {
             set_secure_file_permissions(&path)?;
             let content = fs::read_to_string(&path)?;
             let saved: SavedTokens = serde_json::from_str(&content)?;
-            self.access_token = Some(saved.access_token);
-            self.refresh_token = saved.refresh_token;
-            self.token_expiry = saved.token_expiry;
+            self.restore_tokens(saved)?;
         }
+        Ok(())
+    }
+
+    fn restore_tokens(&mut self, saved: SavedTokens) -> Result<()> {
+        anyhow::ensure!(
+            saved.vault == Some(self.vault_binding()?),
+            "Saved tokens belong to a different or older session. Please login again."
+        );
+        self.access_token = Some(saved.access_token);
+        self.refresh_token = saved.refresh_token;
+        self.token_expiry = saved.token_expiry;
         Ok(())
     }
 
@@ -1212,6 +1219,14 @@ impl Config {
         Ok(())
     }
 
+    pub(crate) fn delete_login_credentials(&self) -> Result<()> {
+        self.delete_saved_tokens()?;
+        if let (Some(server), Some(id)) = (&self.server, &self.client_id) {
+            delete_keyring_credential(&server_secret_entry(server, id)?, "client secret")?;
+        }
+        Ok(())
+    }
+
     /// Clear all session state and persist the reset config.
     ///
     /// # Errors
@@ -1229,7 +1244,7 @@ impl Config {
         self.delete_saved_keys()?;
         #[cfg(target_os = "macos")]
         self.delete_touch_id()?;
-        self.delete_saved_tokens()?;
+        self.delete_login_credentials()?;
         self.server = None;
         self.client_id = None;
         self.email = None;
@@ -1276,6 +1291,7 @@ struct KeyData {
 
 #[derive(Serialize, Deserialize)]
 struct SavedTokens {
+    vault: Option<[u8; 32]>,
     access_token: String,
     refresh_token: Option<String>,
     token_expiry: Option<i64>,
@@ -1287,6 +1303,17 @@ struct SavedKeys {
     user_keys: Option<KeyData>,
     #[serde(default)]
     org_keys: HashMap<String, KeyData>,
+}
+
+// Keep the public, client-only keyring helpers for existing library users.
+// CLI authentication must never send an unscoped secret to a supplied URL.
+pub(crate) fn server_secret_entry(server: &str, client_id: &str) -> Result<Entry> {
+    use sha2::{Digest, Sha256};
+
+    #[cfg(not(test))]
+    ensure_native_keyring_store()?;
+    let account = BASE64.encode(Sha256::digest(serde_json::to_vec(&(server, client_id))?));
+    Ok(Entry::new("vaultwarden-cli.client-secret", &account)?)
 }
 
 fn keyring_entry(client_id: &str) -> Result<Entry> {
@@ -1712,6 +1739,40 @@ mod tests {
     // Client-secret keyring tests
     mod client_secret_tests {
         use super::*;
+
+        #[test]
+        fn shared_client_id_cannot_reuse_credentials_on_another_server() -> Result<()> {
+            let _guard = crate::KEYRING_TEST_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _mock = MockKeyring::install()?;
+            let temp = tempfile::tempdir()?;
+            let mut original = Config {
+                server: Some("https://vault.example".into()),
+                client_id: Some("shared-id".into()),
+                access_token: Some("test-token".into()),
+                ..Config::default()
+            }
+            .with_config_dir(temp.path());
+            original.save()?;
+            let secret = server_secret_entry("https://vault.example", "shared-id")?;
+            secret.set_password("test-secret")?;
+            let mut other = Config {
+                server: Some("https://other.example".into()),
+                client_id: Some("shared-id".into()),
+                ..Config::default()
+            }
+            .with_config_dir(temp.path());
+            assert!(other.load_saved_tokens().is_err());
+            assert!(!other.is_logged_in());
+            assert!(matches!(
+                server_secret_entry("https://other.example", "shared-id")?.get_password(),
+                Err(KeyringError::NoEntry)
+            ));
+            original.clear()?;
+            assert!(matches!(secret.get_password(), Err(KeyringError::NoEntry)));
+            Ok(())
+        }
 
         #[test]
         fn store_and_get_client_secret_round_trip() -> anyhow::Result<()> {

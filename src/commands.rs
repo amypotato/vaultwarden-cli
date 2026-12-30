@@ -242,8 +242,9 @@ pub async fn login(
         .context("Client ID is required. Use --client-id.")?;
     let client_secret = match client_secret {
         Some(secret) => secret,
-        None => config::get_client_secret(&client_id)
-            .context("Client secret is required. Use --client-secret.")?,
+        None => config::server_secret_entry(&server, &client_id)?
+            .get_password()
+            .context("Client secret is required for this server. Use --client-secret.")?,
     };
 
     let api = ApiClient::new_with_flags(&server, opts.allow_insecure_http)?;
@@ -301,13 +302,17 @@ pub async fn login(
         previous.delete_saved_keys()?;
         if previous.vault_binding()? != config.vault_binding()? {
             previous.delete_touch_id()?;
+            previous.delete_login_credentials()?;
         }
     }
     config.save()?;
 
     // Best-effort secure storage: some environments (headless/minimal Linux) don't provide
     // an activatable secret service over D-Bus.
-    if let Err(err) = config::store_client_secret(&client_id, &client_secret) {
+    let server = config.server.as_deref().context("Missing login server")?;
+    if let Err(err) = config::server_secret_entry(server, &client_id)
+        .and_then(|entry| Ok(entry.set_password(&client_secret)?))
+    {
         eprintln!("Warning: Could not store client secret in system keyring: {err}");
         eprintln!(
             "You can keep using this session. If you need to login again later, pass --client-secret."

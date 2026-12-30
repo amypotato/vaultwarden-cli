@@ -834,18 +834,13 @@ fn config_load_saved_tokens_falls_back_to_legacy_file_when_keyring_read_fails_an
     let _mock_keyring = mock_keyring()?;
     let _allow_key_file = allow_insecure_key_file_fallback();
     let ctx = TestContext::new()?;
-    ctx.create_config_dir()?;
-    anyhow::Context::context(
-        std::fs::write(
-            ctx.tokens_path(),
-            r#"{
-        "access_token": "legacy-token",
-        "refresh_token": "legacy-refresh",
-        "token_expiry": 1234567890
-    }"#,
-        ),
-        "unwrap",
-    )?;
+    ctx.write_config(&Config {
+        client_id: Some("client-token-readok".into()),
+        access_token: Some("legacy-token".into()),
+        refresh_token: Some("legacy-refresh".into()),
+        token_expiry: Some(1_234_567_890),
+        ..Config::default()
+    })?;
 
     let entry = anyhow::Context::context(
         keyring_core::Entry::new("vaultwarden-cli", "client-token-readok:tokens"),
