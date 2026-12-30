@@ -19,6 +19,13 @@ pub enum KeyPersistenceOutcome {
     NotPersisted,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyStoragePolicy {
+    Configured,
+    #[cfg(target_os = "macos")]
+    KeyringRequired,
+}
+
 impl Config {
     fn keys_to_key_data(keys: &CryptoKeys) -> KeyData {
         KeyData {
@@ -59,11 +66,8 @@ impl Config {
     /// Biometric sessions must never fall back to plaintext storage.
     #[cfg(target_os = "macos")]
     pub(crate) fn save_keys_to_keyring(&self) -> Result<()> {
-        let client_id = self.client_id.as_deref().context("Missing client ID")?;
-        self.remove_legacy_keys()?;
-        keyring_entry_for_keys(client_id)?
-            .set_password(&self.serialized_keys()?)
-            .context("Touch ID requires session key storage in the system keyring")
+        self.save_keys_with_policy(KeyStoragePolicy::KeyringRequired)?;
+        Ok(())
     }
 
     /// Persist decrypted keys to the system keyring (or the insecure file
@@ -74,57 +78,30 @@ impl Config {
     /// Returns an error if the keys cannot be serialized or written to the
     /// selected storage.
     pub fn save_keys(&self) -> Result<KeyPersistenceOutcome> {
+        self.save_keys_with_policy(KeyStoragePolicy::Configured)
+    }
+
+    fn save_keys_with_policy(&self, policy: KeyStoragePolicy) -> Result<KeyPersistenceOutcome> {
         let content = self.serialized_keys()?;
-
-        // Stage 1: determine whether we can even attempt the keyring.
-        //
-        // `client_id` is used as the keyring account name.  If it is absent
-        // (e.g. incomplete login, manually edited config) we cannot construct
-        // a stable keyring key and must fall back to file storage.  This is
-        // a security degradation, so we warn explicitly rather than silently
-        // downgrading.
-        let keyring_entry = self.client_id.as_deref().map_or_else(
-            || {
-                emit_warning("Warning: client_id is not set — cannot use the system keyring.");
-                None
-            },
-            |client_id| match keyring_entry_for_keys(client_id) {
-                Ok(entry) => Some(entry),
-                Err(err) => {
-                    emit_warning(&format!(
-                        "Warning: Could not create keyring entry: {err}. \
-                         Key persistence will be disabled unless insecure file fallback is explicitly enabled.",
-                    ));
-                    None
-                }
-            },
-        );
-
-        // Stage 2: write to the keyring if we have an entry; otherwise file.
-        if let Some(entry) = keyring_entry {
-            match entry.set_password(&content) {
-                Ok(()) => {
-                    // Remove legacy keys.json if it exists
-                    let path = self.keys_file_path()?;
-                    if path.exists() {
-                        drop(fs::remove_file(&path));
-                    }
-                    return Ok(KeyPersistenceOutcome::SystemKeyring);
-                }
-                Err(err) => {
-                    emit_warning(&format!(
-                        "Warning: Could not store keys in system keyring: {err}. \
-                         Key persistence will be disabled unless insecure file fallback is explicitly enabled.",
-                    ));
-                }
+        // Never leave plaintext keys behind after a successful secure write.
+        self.remove_legacy_keys()?;
+        let entry = self
+            .client_id
+            .as_deref()
+            .context("client_id is not set")
+            .and_then(keyring_entry_for_keys);
+        let result = entry.and_then(|entry| Ok(entry.set_password(&content)?));
+        match result {
+            Ok(()) => return Ok(KeyPersistenceOutcome::SystemKeyring),
+            Err(err) if policy != KeyStoragePolicy::Configured => {
+                return Err(err)
+                    .context("Touch ID requires session key storage in the system keyring");
             }
+            Err(err) => emit_warning(&format!(
+                "Warning: Could not store keys in system keyring: {err}"
+            )),
         }
-
-        let path = self.keys_file_path()?;
         if !insecure_key_file_fallback_allowed() {
-            if path.exists() {
-                drop(fs::remove_file(&path));
-            }
             emit_warning(&format!(
                 "Warning: Vault keys were not persisted. Unlock state is memory-only because \
                  the system keyring is unavailable. To use the legacy plaintext keys.json \
@@ -138,11 +115,7 @@ impl Config {
              storage. keys.json is owner-only but decrypted vault keys are not encrypted at rest."
         ));
 
-        // Explicit insecure file fallback — reached from all three keyring failure paths:
-        //   • client_id is None
-        //   • keyring entry creation failed
-        //   • keyring set_password failed
-        // write_secure uses fchmod-via-fd to avoid the TOCTOU race.
+        let path = self.keys_file_path()?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).with_context(|| {
                 format!("Failed to create config directory {}", parent.display())
@@ -400,7 +373,6 @@ impl Config {
         Ok(())
     }
 
-    /// Load saved tokens from the system keyring, falling back to the legacy
     /// Load saved tokens from the system keyring, falling back to the legacy
     /// `tokens.json` file.
     ///
