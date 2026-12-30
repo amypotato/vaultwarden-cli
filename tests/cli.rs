@@ -174,3 +174,22 @@ fn unlock_rejects_conflicting_authentication_modes() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn explicit_unlock_modes_reject_password_flags_but_ignore_environment() -> anyhow::Result<()> {
+    let ctx = TestContext::new()?;
+    for mode in ["--touch-id", "--password-prompt", "--disable-touch-id"] {
+        ctx.binary()
+            .args(["unlock", mode, "--password", "test-value"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("--password is only valid"));
+        ctx.binary()
+            .args(["unlock", mode])
+            .env("VAULTWARDEN_PASSWORD", "test-value")
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("--password is only valid").not());
+    }
+    Ok(())
+}

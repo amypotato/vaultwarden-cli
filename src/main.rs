@@ -69,7 +69,7 @@ struct LoginCommand {
 )]
 struct UnlockCommand {
     /// master password (falls back to `VAULTWARDEN_PASSWORD`, then prompts)
-    #[argy(option, short = 'p', env = "VAULTWARDEN_PASSWORD")]
+    #[argy(option, short = 'p')]
     password: Option<String>,
 
     /// always prompt for the master password, ignoring `VAULTWARDEN_PASSWORD`
@@ -544,27 +544,65 @@ async fn dispatch_interpolate(
     .map(|()| commands::CommandOutcome::Success)
 }
 
-async fn dispatch_unlock(command: UnlockCommand, opts: &commands::CommandOptions) -> Result<()> {
-    use commands::UnlockMethod;
+enum UnlockAction {
+    Unlock(commands::UnlockMethod),
+    DisableTouchId,
+}
 
-    let password = command.password.map(zeroize::Zeroizing::new);
-    let method = match (
-        command.enable_touch_id,
-        command.disable_touch_id,
-        command.touch_id,
-        command.password_prompt,
-    ) {
-        (false, true, false, false) => return commands::disable_touch_id(),
-        (true, false, false, false) => UnlockMethod::EnableTouchId(password),
-        (false, false, true, false) => UnlockMethod::TouchId,
-        (false, false, false, true) => UnlockMethod::PasswordPrompt,
-        (false, false, false, false) => UnlockMethod::Auto(password),
-        _ => anyhow::bail!(
+impl TryFrom<UnlockCommand> for UnlockAction {
+    type Error = anyhow::Error;
+
+    fn try_from(command: UnlockCommand) -> Result<Self> {
+        use commands::UnlockMethod;
+        use zeroize::Zeroizing;
+
+        let password = command.password.map(Zeroizing::new);
+        let modes = [
+            command.enable_touch_id,
+            command.disable_touch_id,
+            command.touch_id,
+            command.password_prompt,
+        ];
+        anyhow::ensure!(
+            modes.into_iter().filter(|enabled| *enabled).count() <= 1,
             "Choose only one of --enable-touch-id, --disable-touch-id, --touch-id or --password-prompt"
-        ),
-    };
-    commands::unlock_with_method(method, opts).await?;
-    Ok(())
+        );
+        anyhow::ensure!(
+            password.is_none()
+                || !(command.touch_id || command.password_prompt || command.disable_touch_id),
+            "--password is only valid for plain unlock or --enable-touch-id"
+        );
+        if command.disable_touch_id {
+            return Ok(Self::DisableTouchId);
+        }
+        if command.touch_id {
+            return Ok(Self::Unlock(UnlockMethod::TouchId));
+        }
+        if command.password_prompt {
+            return Ok(Self::Unlock(UnlockMethod::PasswordPrompt));
+        }
+
+        // Explicit biometric and password-prompt modes never read the environment.
+        let password = password.or_else(|| {
+            std::env::var("VAULTWARDEN_PASSWORD")
+                .ok()
+                .map(Zeroizing::new)
+        });
+        Ok(Self::Unlock(if command.enable_touch_id {
+            UnlockMethod::EnableTouchId(password)
+        } else {
+            UnlockMethod::Auto(password)
+        }))
+    }
+}
+
+async fn dispatch_unlock(command: UnlockCommand, opts: &commands::CommandOptions) -> Result<()> {
+    match UnlockAction::try_from(command)? {
+        UnlockAction::DisableTouchId => commands::disable_touch_id(),
+        UnlockAction::Unlock(method) => {
+            commands::unlock_with_method(method, opts).await.map(|_| ())
+        }
+    }
 }
 
 async fn run_cli(cli: Cli, raw_args: &[&str]) -> Result<commands::CommandOutcome> {
