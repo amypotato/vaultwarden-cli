@@ -401,3 +401,71 @@ fn test_load_empty_keys_file() -> anyhow::Result<()> {
     assert!(loaded.org_keys.is_empty());
     Ok(())
 }
+
+#[test]
+fn credential_records_fit_windows_and_read_legacy_utf16() -> Result<()> {
+    let _mock = MockKeyring::install()?;
+    let temp = TempDir::new()?;
+    let id = "size-test";
+    let mut config = Config {
+        client_id: Some(id.into()),
+        access_token: Some("a".repeat(1130)),
+        crypto_keys: Some(CryptoKeys::from_key_bytes([1; 32], [2; 32])),
+        ..Config::default()
+    }
+    .with_config_dir(temp.path());
+    for i in 0..7 {
+        let org =
+            OrgId::new(format!("11111111-2222-3333-4444-{i:012}")).map_err(anyhow::Error::msg)?;
+        config
+            .org_crypto_keys
+            .insert(org, CryptoKeys::from_key_bytes([3; 32], [4; 32]));
+    }
+    config.save_tokens()?;
+    config.save_keys()?;
+    for entry in [keyring_entry_for_tokens(id)?, keyring_entry_for_keys(id)?] {
+        let bytes = entry.get_secret()?;
+        assert!(bytes.len() <= 2560);
+        let wide = std::str::from_utf8(&bytes)?
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>();
+        entry.set_secret(&wide)?;
+    }
+    let mut restored = Config {
+        client_id: Some(id.into()),
+        ..Config::default()
+    }
+    .with_config_dir(temp.path());
+    restored.load_saved_tokens()?;
+    restored.load_saved_keys()?;
+    assert_eq!(restored.access_token, config.access_token);
+    assert_eq!(restored.org_crypto_keys.len(), 7);
+    Ok(())
+}
+
+#[test]
+fn oversized_credentials_never_fall_back_to_files() -> Result<()> {
+    let _mock = MockKeyring::install()?;
+    let temp = TempDir::new()?;
+    let id = "too-long";
+    let config = Config {
+        client_id: Some(id.into()),
+        access_token: Some("fixture".into()),
+        crypto_keys: Some(CryptoKeys::from_key_bytes([1; 32], [2; 32])),
+        ..Config::default()
+    }
+    .with_config_dir(temp.path());
+    for entry in [keyring_entry_for_tokens(id)?, keyring_entry_for_keys(id)?] {
+        entry
+            .as_any()
+            .downcast_ref::<keyring_core::mock::Cred>()
+            .context("mock")?
+            .set_error(KeyringError::TooLong("secret".into(), 2560));
+    }
+    assert!(config.save_tokens().is_err());
+    assert!(config.save_keys().is_err());
+    assert!(!config.tokens_file_path()?.exists());
+    assert!(!config.keys_file_path()?.exists());
+    Ok(())
+}

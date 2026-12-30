@@ -26,6 +26,28 @@ enum KeyStoragePolicy {
     KeyringRequired,
 }
 
+// Store JSON as UTF-8 bytes. Windows converts password strings to UTF-16,
+// which can push a valid record over Credential Manager's size limit.
+fn decode_record<T: serde::de::DeserializeOwned>(content: Vec<u8>) -> Result<T> {
+    let bytes = Zeroizing::new(content);
+    // Previous Windows writes used set_password on compact JSON objects.
+    if bytes.starts_with(b"{\0") {
+        anyhow::ensure!(bytes.len().is_multiple_of(2), "Truncated UTF-16 credential");
+        let units = Zeroizing::new(
+            bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(u16::from_le_bytes)
+                .collect::<Vec<_>>(),
+        );
+        let json = Zeroizing::new(String::from_utf16(&units)?);
+        return Ok(serde_json::from_str(&json)?);
+    }
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
 impl Config {
     fn keys_to_key_data(keys: &CryptoKeys) -> KeyData {
         KeyData {
@@ -90,9 +112,17 @@ impl Config {
             .as_deref()
             .context("client_id is not set")
             .and_then(keyring_entry_for_keys);
-        let result = entry.and_then(|entry| Ok(entry.set_password(&content)?));
+        let result = entry.and_then(|entry| Ok(entry.set_secret(content.as_bytes())?));
         match result {
             Ok(()) => return Ok(KeyPersistenceOutcome::SystemKeyring),
+            Err(err)
+                if matches!(
+                    err.downcast_ref::<KeyringError>(),
+                    Some(KeyringError::TooLong(..))
+                ) =>
+            {
+                return Err(err).context("Vault keys exceed the system keyring limit");
+            }
             Err(err) if policy != KeyStoragePolicy::Configured => {
                 return Err(err)
                     .context("Touch ID requires session key storage in the system keyring");
@@ -146,13 +176,9 @@ impl Config {
         if let Some(client_id) = &self.client_id
             && let Ok(entry) = keyring_entry_for_keys(client_id)
         {
-            match entry.get_password() {
+            match entry.get_secret() {
                 Ok(content) => {
-                    let content = Zeroizing::new(content);
-                    // Entry present; it is authoritative. A corrupt entry
-                    // is a persistence problem — fail loudly rather than
-                    // silently treating the vault as locked.
-                    let saved: SavedKeys = serde_json::from_str(&content)
+                    let saved: SavedKeys = decode_record(content)
                         .with_context(|| "Saved keys in system keyring are corrupt")?;
                     return self.restore_keys(saved);
                 }
@@ -343,7 +369,7 @@ impl Config {
 
         // Stage 2: write to keyring if available; otherwise file.
         if let Some(entry) = keyring_entry {
-            match entry.set_password(&content) {
+            match entry.set_secret(content.as_bytes()) {
                 Ok(()) => {
                     // Remove tokens.json if it exists (keyring is now authoritative)
                     let path = self.tokens_file_path()?;
@@ -351,6 +377,9 @@ impl Config {
                         drop(fs::remove_file(&path));
                     }
                     return Ok(());
+                }
+                Err(err @ KeyringError::TooLong(..)) => {
+                    return Err(err).context("Tokens exceed the system keyring limit");
                 }
                 Err(err) => {
                     emit_warning(&format!(
@@ -389,10 +418,9 @@ impl Config {
         if let Some(client_id) = &self.client_id
             && let Ok(entry) = keyring_entry_for_tokens(client_id)
         {
-            match entry.get_password() {
+            match entry.get_secret() {
                 Ok(content) => {
-                    let content = Zeroizing::new(content);
-                    let saved: SavedTokens = serde_json::from_str(&content)
+                    let saved: SavedTokens = decode_record(content)
                         .with_context(|| "Saved tokens in system keyring are corrupt")?;
                     return self.restore_tokens(saved);
                 }
