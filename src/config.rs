@@ -495,6 +495,12 @@ pub enum KeyPersistenceOutcome {
     NotPersisted,
 }
 
+#[derive(Clone, Copy)]
+enum KeyLoading {
+    Session,
+    Skip,
+}
+
 impl Config {
     /// Return the directory used to store configuration files.
     ///
@@ -590,7 +596,18 @@ impl Config {
     ///
     /// Returns an error if the config file cannot be read or parsed.
     pub fn load_from_dir(config_dir: impl Into<PathBuf>) -> Result<Self> {
-        let config_dir = config_dir.into();
+        Self::read_config(config_dir.into(), KeyLoading::Session)
+    }
+
+    /// Authentication and cleanup never need to fetch existing decryption keys.
+    pub(crate) fn load_auth_session() -> Result<Session<LoggedOut>> {
+        Ok(Session {
+            config: Self::read_config(Self::config_dir()?, KeyLoading::Skip)?,
+            _state: std::marker::PhantomData,
+        })
+    }
+
+    fn read_config(config_dir: PathBuf, keys: KeyLoading) -> Result<Self> {
         let path = config_dir.join("config.json");
         if path.exists() {
             let content = fs::read_to_string(&path)
@@ -604,7 +621,9 @@ impl Config {
             // unreadable keyring entry is a real persistence problem and must
             // be surfaced rather than silently masking an unlocked vault as
             // locked.
-            if let Err(err) = config.load_saved_keys() {
+            if matches!(keys, KeyLoading::Session)
+                && let Err(err) = config.load_saved_keys()
+            {
                 emit_warning(&format!(
                     "Warning: Failed to load saved keys from system keyring: {err:#}",
                 ));
@@ -716,18 +735,7 @@ impl Config {
         Ok(CryptoKeys::from_key_bytes(enc_key, mac_key))
     }
 
-    /// Persist decrypted keys to the system keyring (or the insecure file
-    /// fallback when explicitly enabled).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the keys cannot be serialized or written to the
-    /// selected storage.
-    pub fn save_keys(&self) -> Result<KeyPersistenceOutcome> {
-        // Store keys in the OS keyring instead of a plaintext file.
-        // If keyring is unavailable, default to no-persist rather than writing
-        // decrypted keys to disk. A plaintext file fallback exists only behind
-        // an explicit unsafe compatibility/test opt-in.
+    fn serialized_keys(&self) -> Result<zeroize::Zeroizing<String>> {
         let user_keys = self.crypto_keys.as_ref().map(Self::keys_to_key_data);
         let org_keys: HashMap<String, KeyData> = self
             .org_crypto_keys
@@ -739,7 +747,28 @@ impl Config {
             user_keys,
             org_keys,
         };
-        let content = serde_json::to_string(&saved)?;
+        Ok(zeroize::Zeroizing::new(serde_json::to_string(&saved)?))
+    }
+
+    /// Biometric sessions must never fall back to plaintext storage.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn save_keys_to_keyring(&self) -> Result<()> {
+        let client_id = self.client_id.as_deref().context("Missing client ID")?;
+        self.remove_legacy_keys()?;
+        keyring_entry_for_keys(client_id)?
+            .set_password(&self.serialized_keys()?)
+            .context("Touch ID requires session key storage in the system keyring")
+    }
+
+    /// Persist decrypted keys to the system keyring (or the insecure file
+    /// fallback when explicitly enabled).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the keys cannot be serialized or written to the
+    /// selected storage.
+    pub fn save_keys(&self) -> Result<KeyPersistenceOutcome> {
+        let content = self.serialized_keys()?;
 
         // Stage 1: determine whether we can even attempt the keyring.
         //
@@ -926,10 +955,48 @@ impl Config {
             delete_keyring_credential(&entry, "saved vault keys")?;
         }
 
-        // Also remove legacy keys.json if it exists
-        let path = self.keys_file_path()?;
-        if path.exists() {
-            fs::remove_file(&path)?;
+        self.remove_legacy_keys()
+    }
+
+    fn remove_legacy_keys(&self) -> Result<()> {
+        match fs::remove_file(self.keys_file_path()?) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err).context("Failed to remove legacy keys.json"),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn touch_id_entry(&self) -> Result<Entry> {
+        let client_id = self.client_id.as_deref().context("Missing client ID")?;
+        #[cfg(not(test))]
+        ensure_native_keyring_store()?;
+        Ok(Entry::new("vaultwarden-cli.touch-id", client_id)?)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn touch_id_record(&self) -> Result<Option<Vec<u8>>> {
+        if self.client_id.is_none() {
+            return Ok(None);
+        }
+        match self.touch_id_entry()?.get_secret() {
+            Ok(record) => Ok(Some(record)),
+            Err(KeyringError::NoEntry) => Ok(None),
+            Err(err) => Err(err).context("Failed to read Touch ID enrollment"),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn save_touch_id(&self, record: &[u8]) -> Result<()> {
+        self.touch_id_entry()?
+            .set_secret(record)
+            .context("Failed to store Touch ID enrollment")
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn delete_touch_id(&self) -> Result<()> {
+        if self.client_id.is_some() {
+            delete_keyring_credential(&self.touch_id_entry()?, "Touch ID enrollment")?;
         }
         Ok(())
     }
@@ -1093,6 +1160,11 @@ impl Config {
     /// Returns an error if the saved keys or tokens cannot be deleted, or the
     /// config cannot be saved.
     pub fn clear(&mut self) -> Result<()> {
+        // All Keychain lookups need the original account identifier.
+        self.delete_saved_keys()?;
+        #[cfg(target_os = "macos")]
+        self.delete_touch_id()?;
+        self.delete_saved_tokens()?;
         self.server = None;
         self.client_id = None;
         self.email = None;
@@ -1104,8 +1176,7 @@ impl Config {
         self.encrypted_key = None;
         self.encrypted_private_key = None;
         self.org_keys.clear();
-        self.delete_saved_keys()?;
-        self.delete_saved_tokens()?;
+        self.kdf_iterations = None;
         self.save()
     }
 
@@ -1132,7 +1203,7 @@ impl Config {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, zeroize::ZeroizeOnDrop)]
 struct KeyData {
     enc_key: String,
     mac_key: String,
@@ -1614,6 +1685,77 @@ mod tests {
 
     mod keyring_delete_tests {
         use super::*;
+
+        #[test]
+        fn clear_removes_real_entries_before_forgetting_client_id() -> Result<()> {
+            let _guard = crate::KEYRING_TEST_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _mock = MockKeyring::install()?;
+            let temp = tempfile::tempdir()?;
+            let id = "cleanup-test";
+            let mut config = Config {
+                client_id: Some(id.into()),
+                server: Some("https://vault.example".into()),
+                access_token: Some("token".into()),
+                crypto_keys: Some(CryptoKeys::from_key_bytes([1; 32], [2; 32])),
+                ..Config::default()
+            }
+            .with_config_dir(temp.path());
+            config.save()?;
+            config.save_keys()?;
+            let keys = keyring_entry_for_keys(id)?;
+            let tokens = keyring_entry_for_tokens(id)?;
+            assert!(keys.get_secret().is_ok());
+            assert!(tokens.get_secret().is_ok());
+            #[cfg(target_os = "macos")]
+            let enrollment = {
+                config.save_touch_id(b"sealed")?;
+                config.delete_saved_keys()?;
+                assert_eq!(
+                    config.touch_id_record()?.as_deref(),
+                    Some(b"sealed".as_slice())
+                );
+                assert!(!Config::load_from_dir(temp.path())?.is_unlocked());
+                config.save_keys_to_keyring()?;
+                config.touch_id_entry()?
+            };
+            config.clear()?;
+            assert!(matches!(keys.get_secret(), Err(KeyringError::NoEntry)));
+            assert!(matches!(tokens.get_secret(), Err(KeyringError::NoEntry)));
+            #[cfg(target_os = "macos")]
+            assert!(matches!(
+                enrollment.get_secret(),
+                Err(KeyringError::NoEntry)
+            ));
+            Ok(())
+        }
+
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn failed_biometric_persistence_never_writes_plaintext() -> Result<()> {
+            let _guard = crate::KEYRING_TEST_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _mock = MockKeyring::install()?;
+            let temp = tempfile::tempdir()?;
+            let id = "test-biometric";
+            let config = Config {
+                client_id: Some(id.into()),
+                crypto_keys: Some(CryptoKeys::from_key_bytes([1; 32], [2; 32])),
+                ..Config::default()
+            }
+            .with_config_dir(temp.path());
+            let keys = keyring_entry_for_keys(id)?;
+            fail_next_keyring_call(&keys)?;
+            assert!(config.save_keys_to_keyring().is_err());
+            assert!(!config.keys_file_path()?.exists());
+            assert!(matches!(keys.get_secret(), Err(KeyringError::NoEntry)));
+            config.save_touch_id(b"sealed")?;
+            config.delete_touch_id()?;
+            assert!(config.touch_id_record()?.is_none());
+            Ok(())
+        }
 
         #[test]
         fn delete_saved_keys_ignores_missing_keyring_entry() -> anyhow::Result<()> {

@@ -62,11 +62,31 @@ struct LoginCommand {
 
 #[derive(FromArgs)]
 #[argy(subcommand, name = "unlock")]
-/// unlock the vault with master password
+/// unlock with your master password or enrolled Touch ID
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "argy switches are converted to one UnlockMethod before dispatch"
+)]
 struct UnlockCommand {
     /// master password (falls back to `VAULTWARDEN_PASSWORD`, then prompts)
     #[argy(option, short = 'p', env = "VAULTWARDEN_PASSWORD")]
     password: Option<String>,
+
+    /// always prompt for the master password, ignoring `VAULTWARDEN_PASSWORD`
+    #[argy(switch)]
+    password_prompt: bool,
+
+    /// enroll or replace Touch ID using your master password (macOS)
+    #[argy(switch)]
+    enable_touch_id: bool,
+
+    /// remove Touch ID enrollment without unlocking (macOS)
+    #[argy(switch)]
+    disable_touch_id: bool,
+
+    /// require Touch ID, even with redirected stdin (macOS)
+    #[argy(switch)]
+    touch_id: bool,
 }
 
 #[derive(FromArgs)]
@@ -518,6 +538,28 @@ async fn dispatch_interpolate(
     .map(|()| commands::CommandOutcome::Success)
 }
 
+async fn dispatch_unlock(command: UnlockCommand, opts: &commands::CommandOptions) -> Result<()> {
+    use commands::UnlockMethod;
+
+    let method = match (
+        command.enable_touch_id,
+        command.disable_touch_id,
+        command.touch_id,
+        command.password_prompt,
+    ) {
+        (false, true, false, false) => return commands::disable_touch_id(),
+        (true, false, false, false) => UnlockMethod::EnableTouchId(command.password),
+        (false, false, true, false) => UnlockMethod::TouchId,
+        (false, false, false, true) => UnlockMethod::PasswordPrompt,
+        (false, false, false, false) => UnlockMethod::Auto(command.password),
+        _ => anyhow::bail!(
+            "Choose only one of --enable-touch-id, --disable-touch-id, --touch-id or --password-prompt"
+        ),
+    };
+    commands::unlock_with_method(method, opts).await?;
+    Ok(())
+}
+
 async fn run_cli(cli: Cli, raw_args: &[&str]) -> Result<commands::CommandOutcome> {
     let opts = command_options_for_cli(&cli);
 
@@ -529,9 +571,9 @@ async fn run_cli(cli: Cli, raw_args: &[&str]) -> Result<commands::CommandOutcome
         }) => commands::login(server, client_id, client_secret, &opts)
             .await
             .map(|_| commands::CommandOutcome::Success),
-        Commands::Unlock(UnlockCommand { password }) => commands::unlock(password, &opts)
+        Commands::Unlock(command) => dispatch_unlock(command, &opts)
             .await
-            .map(|_| commands::CommandOutcome::Success),
+            .map(|()| commands::CommandOutcome::Success),
         Commands::Lock(LockCommand {}) => {
             commands::lock().map(|_| commands::CommandOutcome::Success)
         }
@@ -1101,7 +1143,7 @@ mod tests {
     fn test_cli_unlock_parsing() -> anyhow::Result<()> {
         let cli = Cli::from_args(&["vaultwarden-cli"], &["unlock", "--password", "secret"])
             .map_err(|e| anyhow::anyhow!("parse cli: {}", e.output))?;
-        let Commands::Unlock(UnlockCommand { password }) = cli.command else {
+        let Commands::Unlock(UnlockCommand { password, .. }) = cli.command else {
             return Err(anyhow::anyhow!("expected Unlock command"));
         };
         assert_eq!(password, Some("secret".to_string()));

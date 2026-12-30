@@ -82,7 +82,13 @@ fn acquire_token_refresh_lock_blocking(path: &std::path::Path) -> Result<TokenRe
         fs::create_dir_all(parent)
             .with_context(|| format!("Failed to create config directory {}", parent.display()))?;
     }
-    let file = OpenOptions::new()
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options
         .read(true)
         .write(true)
         .create(true)
@@ -256,7 +262,7 @@ pub async fn login(
     client_secret: Option<String>,
     opts: &CommandOptions,
 ) -> Result<Session<LoggedInLocked>> {
-    let mut session = Config::load_session()?;
+    let mut session = Config::load_auth_session()?;
     let config = &mut session.config;
 
     // Use provided values or existing config
@@ -291,6 +297,19 @@ pub async fn login(
     // move into the config instead of being cloned for the sync request.
     let sync_response = api.sync(&token_response.access_token).await?;
 
+    let _guard = acquire_token_refresh_lock(config).await?;
+    #[cfg(target_os = "macos")]
+    let previous = Config::load_auth_session()?;
+    #[cfg(target_os = "macos")]
+    if previous.is_logged_in() {
+        previous.delete_saved_keys()?;
+        if previous.client_id.as_ref() != Some(&client_id)
+            || previous.server.as_ref() != Some(&server)
+            || previous.encrypted_key != token_response.key
+        {
+            previous.delete_touch_id()?;
+        }
+    }
     // Stage configuration in memory. Persist only after the post-login sync
     // succeeds, so a token success followed by sync failure cannot leave a
     // partially logged-in session on disk.
@@ -332,11 +351,11 @@ pub async fn login(
     if let Some(summary) = login_org_summary(config.org_keys.len()) {
         println!("{summary}");
     }
-    println!("Run 'vaultwarden-cli unlock' to unlock the vault with your master password.");
+    println!("Run 'vaultwarden-cli unlock' to unlock the vault.");
     Ok(session.into_logged_in_locked())
 }
 
-/// Unlock the vault by deriving the master key from the password.
+/// Unlock the vault with a supplied password or the interactive default.
 ///
 /// # Errors
 ///
@@ -346,13 +365,140 @@ pub async fn unlock(
     password: Option<String>,
     opts: &CommandOptions,
 ) -> Result<Session<LoggedInUnlocked>> {
-    let session = Config::load_session()?;
+    unlock_with_method(UnlockMethod::Auto(password), opts).await
+}
+
+/// How to obtain the vault key. An explicit password takes priority over
+/// automatic biometric unlock so existing automation stays noninteractive.
+pub enum UnlockMethod {
+    Auto(Option<String>),
+    PasswordPrompt,
+    EnableTouchId(Option<String>),
+    TouchId,
+}
+
+/// Remove the current enrollment without opening the vault or requiring a valid token.
+///
+/// # Errors
+/// Returns an error if the platform is unsupported or Keychain deletion fails.
+pub fn disable_touch_id() -> Result<()> {
+    #[cfg(not(target_os = "macos"))]
+    anyhow::bail!("Touch ID requires macOS");
+    #[cfg(target_os = "macos")]
+    {
+        let _guard = acquire_token_refresh_lock_blocking(&Config::token_refresh_lock_path()?)?;
+        let config = Config::load_auth_session()?.config;
+        anyhow::ensure!(config.client_id.is_some(), "Not logged in.");
+        config.delete_touch_id()?;
+        println!("Touch ID disabled.");
+        Ok(())
+    }
+}
+
+/// Validate the token before requesting a password or Touch ID.
+///
+/// # Errors
+/// Returns an error on authentication failure or if the session cannot be persisted.
+pub async fn unlock_with_method(
+    method: UnlockMethod,
+    opts: &CommandOptions,
+) -> Result<Session<LoggedInUnlocked>> {
+    let session = Config::load_auth_session()?;
     let locked = session.require_logged_in()?;
     let mut config = locked.config;
 
-    // Ensure token is still valid before prompting for password
     ensure_valid_token(&mut config, opts.allow_insecure_http).await?;
 
+    let keys = match method {
+        UnlockMethod::PasswordPrompt => password_unlock(&config, None)?,
+        #[cfg(not(target_os = "macos"))]
+        UnlockMethod::Auto(password) => password_unlock(&config, password)?,
+        #[cfg(target_os = "macos")]
+        UnlockMethod::Auto(Some(password)) => password_unlock(&config, Some(password))?,
+        #[cfg(not(target_os = "macos"))]
+        UnlockMethod::EnableTouchId(_) | UnlockMethod::TouchId => {
+            anyhow::bail!("Touch ID requires macOS")
+        }
+        #[cfg(target_os = "macos")]
+        UnlockMethod::EnableTouchId(password) => {
+            let keys = password_unlock(&config, password)?;
+            let record = crate::touch_id::enroll(&config, &keys)?;
+            let _guard = guard_unlock(&config).await?;
+            config.save_touch_id(&record)?;
+            println!("Touch ID enabled.");
+            return finish_biometric_unlock(config, keys);
+        }
+        #[cfg(target_os = "macos")]
+        UnlockMethod::Auto(None) | UnlockMethod::TouchId => {
+            let explicit = matches!(method, UnlockMethod::TouchId);
+            if let Some(record) = config.touch_id_record()? {
+                anyhow::ensure!(
+                    explicit || io::stdin().is_terminal(),
+                    "Touch ID needs an interactive terminal. Use --touch-id to explicitly request a prompt."
+                );
+                let keys = crate::touch_id::unlock(&config, &record)?;
+                let _guard = guard_unlock(&config).await?;
+                anyhow::ensure!(
+                    config.touch_id_record()?.as_ref() == Some(&record),
+                    "Touch ID enrollment changed during unlock"
+                );
+                return finish_biometric_unlock(config, keys);
+            }
+            anyhow::ensure!(
+                !explicit,
+                "Touch ID is not enabled. Run 'unlock --enable-touch-id' first."
+            );
+            password_unlock(&config, None)?
+        }
+    };
+    let _guard = guard_unlock(&config).await?;
+    install_vault_keys(&mut config, keys);
+    let key_persistence = config.save_keys()?;
+    if key_persistence == KeyPersistenceOutcome::NotPersisted {
+        anyhow::bail!(
+            "Vault keys were not persisted. Unlock cannot create a reusable unlocked session \
+             because the system keyring is unavailable and VAULTWARDEN_ALLOW_INSECURE_KEY_FILE \
+             is not set."
+        );
+    }
+
+    Ok(unlocked_session(config))
+}
+
+// Do not block lock/logout while the user is at a prompt. Recheck the
+// account under the same file lock as login, logout and token refresh.
+async fn guard_unlock(config: &Config) -> Result<TokenRefreshLock> {
+    let guard = acquire_token_refresh_lock(config).await?;
+    let current = Config::load_auth_session()?.require_logged_in()?;
+    anyhow::ensure!(
+        current.client_id == config.client_id
+            && current.server == config.server
+            && current.access_token == config.access_token
+            && current.encrypted_key == config.encrypted_key,
+        "Login changed during unlock. Please try again."
+    );
+    Ok(guard)
+}
+
+#[cfg(target_os = "macos")]
+fn finish_biometric_unlock(
+    mut config: Config,
+    keys: CryptoKeys,
+) -> Result<Session<LoggedInUnlocked>> {
+    install_vault_keys(&mut config, keys);
+    config.save_keys_to_keyring()?;
+    Ok(unlocked_session(config))
+}
+
+fn unlocked_session(config: Config) -> Session<LoggedInUnlocked> {
+    println!("{}", unlock_success_message(config.org_crypto_keys.len()));
+    Session {
+        config,
+        _state: std::marker::PhantomData,
+    }
+}
+
+fn password_unlock(config: &Config, password: Option<String>) -> Result<CryptoKeys> {
     let email = config
         .email
         .as_ref()
@@ -362,26 +508,29 @@ pub async fn unlock(
         .as_ref()
         .context("Encrypted key not found. Please login again.")?;
     // Get password - either from argument or prompt
-    let password = if let Some(p) = password {
+    let password = zeroize::Zeroizing::new(if let Some(p) = password {
         p
     } else {
         print!("Master password: ");
         io::stdout().flush()?;
         rpassword::read_password()?
-    };
+    });
 
     println!("Deriving key...");
 
     // Derive master key from password and email. Bitwarden clients treat
     // absent iterations as the standard 600_000 default.
-    let iterations = config.kdf_iterations.unwrap_or_else(KdfIterations::default);
+    let iterations = config.kdf_iterations.unwrap_or_default();
     let master_key = MasterKey::derive(&password, email, iterations);
 
     // Decrypt the symmetric key
-    let crypto_keys = master_key
+    master_key
         .decrypt_symmetric_key(encrypted_key)
-        .context("Failed to decrypt vault key. Check your master password.")?;
+        .context("Failed to decrypt vault key. Check your master password.")
+}
 
+fn install_vault_keys(config: &mut Config, crypto_keys: CryptoKeys) {
+    config.org_crypto_keys.clear();
     // Decrypt organization keys if present
     if let Some(encrypted_private_key) = &config.encrypted_private_key {
         println!("Decrypting organization keys...");
@@ -407,33 +556,22 @@ pub async fn unlock(
         }
     }
 
-    // Save the keys
     config.crypto_keys = Some(crypto_keys);
-    let key_persistence = config.save_keys()?;
-    if key_persistence == KeyPersistenceOutcome::NotPersisted {
-        anyhow::bail!(
-            "Vault keys were not persisted. Unlock cannot create a reusable unlocked session \
-             because the system keyring is unavailable and VAULTWARDEN_ALLOW_INSECURE_KEY_FILE \
-             is not set."
-        );
-    }
-
-    println!("{}", unlock_success_message(config.org_crypto_keys.len()));
-    Ok(Session {
-        config,
-        _state: std::marker::PhantomData,
-    })
 }
 
-/// Lock the currently unlocked vault session.
+/// Remove the active session keys, preserving any biometric enrollment.
 ///
 /// # Errors
 ///
-/// Returns an error if no session can be loaded or it is not unlocked.
+/// Returns an error if not logged in or saved keys cannot be removed.
 pub fn lock() -> Result<Session<LoggedInLocked>> {
-    let session = Config::load_session()?;
-    let unlocked = session.require_unlocked()?;
-    unlocked.lock()
+    let _guard = acquire_token_refresh_lock_blocking(&Config::token_refresh_lock_path()?)?;
+    let session = Config::load_auth_session()?;
+    // Even an unavailable token must not prevent clearing the active keys.
+    session.config.delete_saved_keys()?;
+    let locked = session.require_logged_in()?;
+    println!("Vault locked.");
+    Ok(locked)
 }
 
 /// Log out of the current session, clearing stored credentials and config.
@@ -443,10 +581,11 @@ pub fn lock() -> Result<Session<LoggedInLocked>> {
 /// Returns an error if the session cannot be loaded, the stored client
 /// secret cannot be deleted, or the config cannot be cleared.
 pub fn logout() -> Result<Session<LoggedOut>> {
-    let session = Config::load_session()?;
+    let _guard = acquire_token_refresh_lock_blocking(&Config::token_refresh_lock_path()?)?;
+    let session = Config::load_auth_session()?;
     let mut config = session.config;
     // Try logging out - if not logged in, just return success
-    if config.access_token.is_some() && config.server.is_some() {
+    if config.is_logged_in() || config.client_id.is_some() {
         // Delete stored client secret
         if let Some(client_id) = &config.client_id {
             config::delete_client_secret(client_id)?;

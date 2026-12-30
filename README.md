@@ -1,10 +1,10 @@
 # vaultwarden-cli
 
-A pure Rust command-line client for [Vaultwarden](https://github.com/dani-garcia/vaultwarden) (Bitwarden-compatible server). Retrieve secrets from your vault for use in shell scripts, environment variables, and automation workflows.
+A Rust command-line client for [Vaultwarden](https://github.com/dani-garcia/vaultwarden) (Bitwarden-compatible server). Retrieve secrets from your vault for use in shell scripts, environment variables, and automation workflows.
 
 ## Why Rust?
 
-This project is intentionally built in pure Rust rather than Node.js. Command-line tools should be fast, self-contained, and have minimal dependencies. Node.js CLI tools require a runtime, have slow startup times, and bring along thousands of transitive dependencies. Rust compiles to a single static binary that starts instantly and has zero runtime dependencies.
+The CLI ships as a single executable. On macOS, the build links a small Swift bridge to Apple's system frameworks for Touch ID. Other platforms require no Swift tools.
 
 Additionally, this uses the system certificate store for TLS verification, not a bundled certificate store like Node.js. This means it respects your system's CA certificates and corporate proxy configurations out of the box.
 
@@ -15,6 +15,7 @@ Additionally, this uses the system certificate store for TLS verification, not a
 - AES-256-CBC + HMAC-SHA256 decryption (Bitwarden-compatible)
 - RSA-OAEP decryption for organization vault items
 - Persistent sessions with secure credential storage
+- Optional Touch ID unlock on macOS 14 and later
 - Multiple output formats: JSON, environment exports, raw values
 - Search and filter vault items
 - Run commands with secrets injected as environment variables
@@ -34,7 +35,7 @@ Extract the archive and place `vaultwarden-cli` somewhere on your `PATH`.
 
 ### From Source
 
-Requires Rust 1.88+.
+Requires Rust 1.88+. On macOS, install the Xcode Command Line Tools with Swift and the macOS 14 SDK or newer. Use full Xcode when cross-compiling for Intel from Apple Silicon if your Command Line Tools lack Intel Swift compatibility libraries.
 
 ```bash
 git clone https://github.com/haydonryan/vaultwarden-cli.git
@@ -135,6 +136,36 @@ vaultwarden-cli unlock
 
 Note: `unlock` validates (and refreshes if needed) your API token before prompting.
 If the token is expired and cannot be refreshed, you will need to run `vaultwarden-cli login` again.
+
+### Touch ID on macOS
+
+This optional unlock method requires macOS 14 or later, a Secure Enclave, a working login Keychain and at least one fingerprint enrolled in System Settings. Log in normally first. Touch ID works locally and does not replace server authentication.
+
+```bash
+# Enter your master password and confirm with Touch ID
+vaultwarden-cli unlock --enable-touch-id
+
+# Remove the active session keys, keeping the encrypted enrollment
+vaultwarden-cli lock
+
+# In an interactive terminal, use Touch ID if enrolled
+vaultwarden-cli unlock
+
+# Require Touch ID explicitly, including with redirected stdin
+vaultwarden-cli unlock --touch-id
+
+# Recover with a fresh master password prompt
+vaultwarden-cli unlock --password-prompt
+
+# Forget this enrollment without changing the current lock state
+vaultwarden-cli unlock --disable-touch-id
+```
+
+A password supplied with `--password` or `VAULTWARDEN_PASSWORD` takes precedence for plain `unlock` and can be used for enrollment. The explicit `--touch-id` and `--password-prompt` modes ignore stored environment passwords. Without a supplied password, a noninteractive `unlock` refuses to open a Touch ID prompt automatically. Cancellation or failure stops the command. Use `--password-prompt` to recover and `--enable-touch-id` to enroll again after changing fingerprints or rotating the vault key.
+
+Touch ID protects the **unlock** step. Once unlocked, subsequent commands use the normal saved session until you run `lock` or `logout`. There is no automatic timeout. Run `lock` before leaving your Mac unattended. Logout removes both the active keys and the enrollment.
+
+The login Keychain stores the encrypted enrollment separately from the active session. Apple's CryptoKit uses HPKE with P-256, SHA-256 and AES-GCM to encrypt the user vault key for a device-bound Secure Enclave key. The private key operation requires the current fingerprint set. The enrollment is bound to the server, account and encrypted vault key. Neither enrollment nor biometric unlock writes a plaintext key file, even when the legacy file fallback is enabled. The master password is never saved.
 
 ### Retrieving Secrets
 
@@ -330,16 +361,24 @@ If you run in a headless/minimal environment without Secret Service, `vaultwarde
 ## Building
 
 Requirements:
-- Rust 1.70+
+- Rust 1.88+
+- On macOS, Swift and the macOS 14 SDK or newer
 - On Linux: `libdbus-1-dev` and `libsecret-1-dev` for keyring support
 
 ```bash
 cargo build --release
 ```
 
+The opt-in hardware test uses the live test server and a disposable macOS Keychain. It needs two Touch ID approvals. Set `VAULTWARDEN_LIVE_TEST_URL` and `VAULTWARDEN_LIVE_ADMIN_TOKEN` for a disposable server before running it.
+
+```bash
+cargo test --test live_tests -- --ignored session::touch_id_round_trip
+```
+
 ## Tested On
 
 - Arch Linux
+- macOS on Apple Silicon (including Touch ID)
 
 ## Disclaimer
 

@@ -7,6 +7,8 @@ pub mod config;
 pub mod crypto;
 pub mod models;
 mod totp;
+#[cfg(target_os = "macos")]
+mod touch_id;
 
 pub fn install_rustls_crypto_provider() {
     // rustls deprecated the ring provider (0.23.48+) because ring has no

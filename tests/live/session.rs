@@ -228,11 +228,12 @@ async fn unlock_with_correct_password_succeeds() -> anyhow::Result<()> {
         .success()
         .stdout(predicate::str::contains("Vault unlocked"));
 
-    // keys.json should now exist.
-    assert!(
-        env.config_dir.join("keys.json").exists(),
-        "keys.json not written after unlock"
-    );
+    // A native keyring may take precedence over the file fallback.
+    env.binary()
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Vault: Unlocked"));
     Ok(())
 }
 
@@ -341,5 +342,121 @@ async fn get_requires_vault_unlocked() -> anyhow::Result<()> {
             predicate::str::is_match("(?i)(lock|unlock|key)"),
             "unwrap",
         )?);
+    Ok(())
+}
+
+/// Only run explicitly, on a Mac with enrolled fingers. Two Touch ID prompts
+/// cover enrollment and a fresh process opening the locked vault.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "requires a disposable live server and two Touch ID approvals"]
+async fn touch_id_round_trip() -> anyhow::Result<()> {
+    let env = anyhow::Context::context(LiveTestEnv::maybe_create().await?, "live server required")?;
+    env.lock_vault();
+    let binary = || {
+        let mut cmd = env.binary();
+        cmd.env_remove("VAULTWARDEN_ALLOW_INSECURE_KEY_FILE");
+        cmd
+    };
+
+    binary()
+        .args(["unlock", "--touch-id"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("not enabled"));
+    binary()
+        .args(["unlock", "--enable-touch-id"])
+        .env("VAULTWARDEN_PASSWORD", TEST_PASSWORD)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Touch ID enabled"));
+    assert!(!env.config_dir.join("keys.json").exists());
+    binary().arg("lock").assert().success();
+    binary()
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Vault: Locked"));
+    binary()
+        .args(["get", FIXTURE_LOGIN_NAME, "-p"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Vault is locked"));
+    // Redirected stdin must not bring up a biometric prompt implicitly.
+    binary()
+        .arg("unlock")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("interactive terminal"));
+    binary().args(["unlock", "--touch-id"]).assert().success();
+    binary()
+        .args(["get", FIXTURE_LOGIN_NAME, "-p"])
+        .assert()
+        .success()
+        .stdout(crate::live_env::FIXTURE_LOGIN_PASSWORD);
+    assert!(!env.config_dir.join("keys.json").exists());
+    binary().arg("lock").assert().success();
+    binary()
+        .args(["unlock", "--disable-touch-id"])
+        .assert()
+        .success();
+    binary()
+        .args(["unlock", "--touch-id"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("not enabled"));
+    binary()
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Vault: Locked"));
+    binary()
+        .arg("unlock")
+        .env("VAULTWARDEN_PASSWORD", TEST_PASSWORD)
+        .assert()
+        .success();
+    binary().arg("logout").assert().success();
+    binary()
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Not logged in"));
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn touch_id_requires_enrollment_and_valid_password() -> anyhow::Result<()> {
+    let Some(env) = LiveTestEnv::maybe_create().await? else {
+        return Ok(());
+    };
+    env.lock_vault();
+    env.binary_with_password()
+        .args(["unlock", "--touch-id"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("not enabled"));
+    env.binary()
+        .args(["unlock", "--enable-touch-id"])
+        .env("VAULTWARDEN_PASSWORD", "deliberately wrong")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Failed to decrypt vault key"));
+    env.binary()
+        .args(["unlock", "--disable-touch-id"])
+        .assert()
+        .success();
+    env.binary()
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Vault: Locked"));
+    env.binary_with_password()
+        .env_remove("VAULTWARDEN_ALLOW_INSECURE_KEY_FILE")
+        .arg("unlock")
+        .assert()
+        .success();
+    env.binary().arg("lock").assert().success();
+    env.binary().arg("logout").assert().success();
     Ok(())
 }

@@ -872,16 +872,19 @@ fn keyring_access_attempts_native_store_install_before_reporting_no_default_stor
     let previous = keyring_core::unset_default_store();
     let _restore = RestoreDefaultStore(previous);
 
-    let result = vaultwarden_cli::config::store_client_secret("client-native-install", "secret");
+    // Probe a fresh, absent account. Writing a fixed dummy secret here can
+    // leave credentials behind and prompt for Keychain access on rebuilds.
+    let account = format!("test-native-install-{:032x}", rand::random::<u128>());
+    let result = vaultwarden_cli::config::get_client_secret(&account);
     let store_installed = keyring_core::get_default_store().is_some();
-    let reported_no_default_store = result
-        .as_ref()
-        .err()
-        .is_some_and(|err| err.to_string().contains("No default store has been set"));
+    let reported_no_default_store = result.as_ref().err().is_some_and(|err| {
+        err.chain()
+            .any(|cause| cause.to_string().contains("No default store has been set"))
+    });
 
     assert!(
         store_installed || !reported_no_default_store,
-        "keyring access must attempt native store installation; store_installed={store_installed}, result={result:?}"
+        "keyring access must attempt native store installation; store_installed={store_installed}"
     );
 }
 

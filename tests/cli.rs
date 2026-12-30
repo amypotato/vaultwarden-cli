@@ -156,3 +156,21 @@ fn interpolate_accepts_output_file_option() -> anyhow::Result<()> {
         .stderr(predicate::str::contains("Not logged in"));
     Ok(())
 }
+
+#[test]
+fn unlock_rejects_conflicting_authentication_modes() -> anyhow::Result<()> {
+    let ctx = TestContext::new()?;
+    for flags in [
+        ["--touch-id", "--password-prompt"],
+        ["--enable-touch-id", "--disable-touch-id"],
+        ["--touch-id", "--enable-touch-id"],
+    ] {
+        ctx.binary()
+            .arg("unlock")
+            .args(flags)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("Choose only one"));
+    }
+    Ok(())
+}

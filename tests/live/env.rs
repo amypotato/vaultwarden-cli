@@ -109,6 +109,24 @@ pub struct LiveTestEnv {
     pub user_keys: CryptoKeys,
 }
 
+// The native store resolves the login Keychain relative to HOME. Never
+// change the user's default or reuse their personal Keychain.
+#[cfg(target_os = "macos")]
+fn create_test_keychain(home_dir: &std::path::Path) -> Result<()> {
+    let dir = home_dir.join("Library/Keychains");
+    std::fs::create_dir_all(&dir)?;
+    let status = std::process::Command::new("/usr/bin/security")
+        .env("HOME", home_dir)
+        .args(["create-keychain", "-p", &random_hex(32)])
+        .arg(dir.join("login.keychain-db"))
+        .status()?;
+    anyhow::ensure!(
+        status.success(),
+        "Failed to create disposable login Keychain"
+    );
+    Ok(())
+}
+
 impl LiveTestEnv {
     /// Returns `None` when live-test env vars are not set (tests skip silently).
     /// Returns `Some(env)` with a fully provisioned environment.
@@ -140,8 +158,7 @@ impl LiveTestEnv {
         cmd.env("VAULTWARDEN_ALLOW_PLAINTEXT_JSON", "true");
         // Live fixtures intentionally use isolated legacy keys.json storage.
         cmd.env("VAULTWARDEN_ALLOW_INSECURE_KEY_FILE", "true");
-        // Disable keyring so tests stay file-based and fully isolated.
-        cmd.env("KEYRING_BACKEND", "plaintext");
+        cmd.env_remove("VAULTWARDEN_PASSWORD");
         cmd
     }
 
@@ -255,9 +272,16 @@ impl LiveTestEnv {
         let temp_dir = TempDir::new().context("TempDir")?;
         let home_dir = temp_dir.path().join("home");
         let config_root = temp_dir.path().join("config-root");
+        #[cfg(target_os = "macos")]
+        let config_dir =
+            home_dir.join("Library/Application Support/com.vaultwarden.vaultwarden-cli");
+        #[cfg(not(target_os = "macos"))]
         let config_dir = config_root.join("vaultwarden-cli");
         std::fs::create_dir_all(&home_dir)?;
         std::fs::create_dir_all(&config_dir)?;
+
+        #[cfg(target_os = "macos")]
+        create_test_keychain(&home_dir)?;
 
         write_vault_state(
             &config_dir,
