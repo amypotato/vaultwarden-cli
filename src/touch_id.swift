@@ -5,6 +5,11 @@ import Foundation
 import LocalAuthentication
 import Security
 
+private let bindingBytes = 32
+private let vaultKeyBytes = 64
+private let uncompressedP256Bytes = 65
+private let gcmTagBytes = 16
+
 @available(macOS 14, *)
 private struct Enrollment: Codable {
     let sealedPrivateKey: Data
@@ -28,7 +33,9 @@ private struct Enrollment: Codable {
     }
 
     func open(info: Data, context: LAContext) throws -> Data {
-        guard !sealedPrivateKey.isEmpty, encapsulatedKey.count == 65, ciphertext.count == 80
+        guard !sealedPrivateKey.isEmpty,
+              encapsulatedKey.count == uncompressedP256Bytes,
+              ciphertext.count == vaultKeyBytes + gcmTagBytes
         else { throw Failure.invalid }
         let key = try Key(dataRepresentation: sealedPrivateKey, authenticationContext: context)
         var recipient = try HPKE.Recipient(privateKey: key, ciphersuite: Self.suite,
@@ -38,7 +45,7 @@ private struct Enrollment: Codable {
 }
 
 private enum Failure: Int, Error {
-    case unavailable = -1, invalid = -2, denied = -3, lockedOut = -4
+    case unavailable = -1, invalid = -2, denied = -3, lockedOut = -4, cancelled = -5
 }
 
 // Returns bytes written or a negative Failure. Pointers are borrowed only for this call.
@@ -61,11 +68,11 @@ public func touchID(_ enrolling: Bool, _ binding: UnsafePointer<UInt8>,
             ? Failure.lockedOut.rawValue : Failure.unavailable.rawValue
     }
 
-    let info = Data(bytes: binding, count: 32)
+    let info = Data(bytes: binding, count: bindingBytes)
     do {
         let enrollment: Enrollment
         if enrolling {
-            guard count == 64 else { throw Failure.invalid }
+            guard count == vaultKeyBytes else { throw Failure.invalid }
             enrollment = try Enrollment.create(UnsafeRawBufferPointer(start: input, count: count),
                                                info: info)
         } else {
@@ -75,7 +82,7 @@ public func touchID(_ enrolling: Bool, _ binding: UnsafePointer<UInt8>,
         // Verify a fresh enrollment through the same protected operation before saving it.
         var key = try enrollment.open(info: info, context: context)
         defer { key.resetBytes(in: 0..<key.count) }
-        guard key.count == 64 else { throw Failure.invalid }
+        guard key.count == vaultKeyBytes else { throw Failure.invalid }
         if enrolling {
             let encoded = try JSONEncoder().encode(enrollment)
             guard encoded.count <= capacity else { throw Failure.invalid }
@@ -89,7 +96,19 @@ public func touchID(_ enrolling: Bool, _ binding: UnsafePointer<UInt8>,
         return failure.rawValue
     } catch is DecodingError {
         return Failure.invalid.rawValue
+    } catch CryptoKitError.authenticationFailure {
+        return Failure.invalid.rawValue
+    } catch let error as LAError {
+        switch error.code {
+        case .userCancel, .systemCancel, .appCancel: return Failure.cancelled.rawValue
+        case .biometryLockout: return Failure.lockedOut.rawValue
+        default: return Failure.denied.rawValue
+        }
     } catch {
+        let status = error as NSError
+        if status.domain == NSOSStatusErrorDomain && status.code == Int(errSecUserCanceled) {
+            return Failure.cancelled.rawValue
+        }
         return Failure.denied.rawValue
     }
 }

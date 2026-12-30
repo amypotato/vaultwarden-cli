@@ -6,12 +6,14 @@ use crate::crypto::CryptoKeys;
 use anyhow::{Context, Result, bail, ensure};
 use zeroize::Zeroizing;
 
+const BINDING_BYTES: usize = 32;
+const KEY_BYTES: usize = 64;
 const MAX_RECORD: usize = 8192;
 const RECOVERY: &str = "Use 'unlock --password-prompt' to unlock with your master password.";
 
 // Bind to the exact login and password-protected key, including its integrity
 // tag. A new encrypted key, even for the same account, requires re-enrollment.
-fn binding(config: &Config) -> Result<[u8; 32]> {
+fn binding(config: &Config) -> Result<[u8; BINDING_BYTES]> {
     let encrypted = config
         .encrypted_key
         .as_deref()
@@ -28,24 +30,34 @@ fn binding(config: &Config) -> Result<[u8; 32]> {
 
 pub fn enroll(config: &Config, keys: &CryptoKeys) -> Result<Vec<u8>> {
     let digest = binding(config)?;
-    let mut raw = Zeroizing::new([0u8; 64]);
-    raw[..32].copy_from_slice(keys.enc_key_bytes());
-    raw[32..].copy_from_slice(keys.mac_key_bytes());
+    let mut raw = Zeroizing::new([0u8; KEY_BYTES]);
+    raw[..KEY_BYTES / 2].copy_from_slice(keys.enc_key_bytes());
+    raw[KEY_BYTES / 2..].copy_from_slice(keys.mac_key_bytes());
     let mut record = vec![0; MAX_RECORD];
-    record[..32].copy_from_slice(&digest);
-    let len = native(Operation::Enroll, &digest, &raw[..], &mut record[32..])?;
-    record.truncate(32 + len);
+    record[..BINDING_BYTES].copy_from_slice(&digest);
+    let len = native(
+        Operation::Enroll,
+        &digest,
+        &raw[..],
+        &mut record[BINDING_BYTES..],
+    )?;
+    record.truncate(BINDING_BYTES + len);
     Ok(record)
 }
 
 pub fn unlock(config: &Config, record: &[u8]) -> Result<CryptoKeys> {
     let digest = binding(config)?;
     ensure!(
-        (33..=MAX_RECORD).contains(&record.len()) && record.starts_with(&digest),
+        (BINDING_BYTES + 1..=MAX_RECORD).contains(&record.len()) && record.starts_with(&digest),
         "Touch ID enrollment is invalid or out of date. {RECOVERY}"
     );
-    let mut raw = Zeroizing::new([0u8; 64]);
-    let len = native(Operation::Unlock, &digest, &record[32..], &mut raw[..])?;
+    let mut raw = Zeroizing::new([0u8; KEY_BYTES]);
+    let len = native(
+        Operation::Unlock,
+        &digest,
+        &record[BINDING_BYTES..],
+        &mut raw[..],
+    )?;
     CryptoKeys::from_symmetric_key(&raw[..len])
 }
 
@@ -61,7 +73,7 @@ enum Operation {
 )]
 fn native(
     operation: Operation,
-    binding: &[u8; 32],
+    binding: &[u8; BINDING_BYTES],
     input: &[u8],
     output: &mut [u8],
 ) -> Result<usize> {
@@ -89,14 +101,29 @@ fn native(
             output.len().try_into()?,
         )
     };
+    native_result(result, output.len())
+}
+
+// Negative values are the raw values of Failure in touch_id.swift.
+fn native_result(result: isize, capacity: usize) -> Result<usize> {
+    const UNAVAILABLE: isize = -1;
+    const INVALID: isize = -2;
+    const DENIED: isize = -3;
+    const LOCKED_OUT: isize = -4;
+    const CANCELLED: isize = -5;
+
     match result {
-        -1 => bail!(
+        UNAVAILABLE => bail!(
             "Touch ID unavailable. Requires macOS 14+, Secure Enclave and enrolled fingerprints. {RECOVERY}"
         ),
-        -4 => bail!("Touch ID is locked out. Unlock your Mac with its login password. {RECOVERY}"),
-        -2 => bail!("Invalid Touch ID enrollment. {RECOVERY}"),
-        n if n > 0 && n.unsigned_abs() <= output.len() => Ok(n.unsigned_abs()),
-        _ => bail!("Touch ID cancelled, denied or enrollment invalidated. {RECOVERY}"),
+        INVALID => bail!("Invalid Touch ID enrollment. {RECOVERY}"),
+        DENIED => bail!("Touch ID denied or enrollment invalidated. {RECOVERY}"),
+        LOCKED_OUT => {
+            bail!("Touch ID is locked out. Unlock your Mac with its login password. {RECOVERY}")
+        }
+        CANCELLED => bail!("Touch ID cancelled. {RECOVERY}"),
+        n if n > 0 && n.unsigned_abs() <= capacity => Ok(n.unsigned_abs()),
+        _ => bail!("Unexpected Touch ID response. {RECOVERY}"),
     }
 }
 
@@ -155,10 +182,32 @@ mod tests {
     }
 
     #[test]
+    fn native_errors_and_invalid_lengths_fail_closed() -> Result<()> {
+        for (code, message) in [
+            (-1, "unavailable"),
+            (-2, "Invalid"),
+            (-3, "denied"),
+            (-4, "locked out"),
+            (-5, "cancelled"),
+            (isize::MIN, "Unexpected"),
+            (0, "Unexpected"),
+            (65, "Unexpected"),
+        ] {
+            let error = native_result(code, KEY_BYTES)
+                .err()
+                .context("unexpected success")?;
+            assert!(error.to_string().contains(message));
+            assert!(error.to_string().contains("--password-prompt"));
+        }
+        assert_eq!(native_result(64, KEY_BYTES)?, KEY_BYTES);
+        Ok(())
+    }
+
+    #[test]
     fn invalid_enrollments_do_not_prompt() -> Result<()> {
         let mut config = account();
         let digest = binding(&config)?;
-        for size in [0, 32, MAX_RECORD + 1] {
+        for size in [0, BINDING_BYTES, MAX_RECORD + 1] {
             let mut record = digest.to_vec();
             record.resize(size, 0);
             assert!(unlock(&config, &record).is_err());
