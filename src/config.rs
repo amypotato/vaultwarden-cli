@@ -1011,6 +1011,28 @@ impl Config {
             .context("Failed to store Touch ID enrollment")
     }
 
+    // The caller holds SessionLock across both Keychain writes. Restore the
+    // old enrollment if the session can't be stored, including first use.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn save_enrollment_and_keys(&self, record: &[u8]) -> Result<()> {
+        let previous = self.touch_id_record()?;
+        self.save_touch_id(record)?;
+        if let Err(error) = self.save_keys_to_keyring() {
+            let rollback = match previous {
+                Some(old) => self.save_touch_id(&old),
+                None => self.delete_touch_id(),
+            };
+            if let Err(rollback_error) = rollback {
+                return Err(error).context(format!(
+                    "Could not restore the previous Touch ID enrollment ({rollback_error}). \
+                     Touch ID may be enabled. Run 'unlock --disable-touch-id' to remove it."
+                ));
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
     #[cfg(target_os = "macos")]
     pub(crate) fn delete_touch_id(&self) -> Result<()> {
         if self.client_id.is_some() {
@@ -1752,6 +1774,40 @@ mod tests {
                 enrollment.get_secret(),
                 Err(KeyringError::NoEntry)
             ));
+            Ok(())
+        }
+
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn enrollment_rolls_back_if_session_storage_fails() -> Result<()> {
+            let _guard = crate::KEYRING_TEST_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _mock = MockKeyring::install()?;
+            let temp = tempfile::tempdir()?;
+            let config = Config {
+                client_id: Some("enrollment-test".into()),
+                crypto_keys: Some(CryptoKeys::from_key_bytes([1; 32], [2; 32])),
+                ..Config::default()
+            }
+            .with_config_dir(temp.path());
+            let keys = keyring_entry_for_keys("enrollment-test")?;
+            for previous in [None, Some(b"old".as_slice())] {
+                if let Some(record) = previous {
+                    config.save_touch_id(record)?;
+                }
+                fail_next_keyring_call(&keys)?;
+                assert!(config.save_enrollment_and_keys(b"new").is_err());
+                assert_eq!(config.touch_id_record()?.as_deref(), previous);
+                assert!(matches!(keys.get_secret(), Err(KeyringError::NoEntry)));
+                assert!(!config.keys_file_path()?.exists());
+            }
+            config.save_enrollment_and_keys(b"new")?;
+            assert_eq!(
+                config.touch_id_record()?.as_deref(),
+                Some(b"new".as_slice())
+            );
+            assert!(keys.get_secret().is_ok());
             Ok(())
         }
 

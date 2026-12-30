@@ -395,9 +395,10 @@ pub async fn unlock_with_method(
             let record = crate::touch_id::enroll(&config, &keys)?;
             let guard = guard_unlock(&config).await?;
             config.session_revision = guard.invalidate()?;
-            config.save_touch_id(&record)?;
+            install_vault_keys(&mut config, keys);
+            config.save_enrollment_and_keys(&record)?;
             println!("Touch ID enabled.");
-            return finish_biometric_unlock(config, keys);
+            return Ok(unlocked_session(config));
         }
         #[cfg(target_os = "macos")]
         UnlockMethod::Auto(None) | UnlockMethod::TouchId => {
