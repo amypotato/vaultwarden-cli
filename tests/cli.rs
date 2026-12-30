@@ -184,12 +184,17 @@ fn explicit_unlock_modes_reject_password_flags_but_ignore_environment() -> anyho
             .assert()
             .failure()
             .stderr(predicate::str::contains("--password is only valid"));
+        let error = if mode == "--disable-touch-id" && !cfg!(target_os = "macos") {
+            "Touch ID requires macOS"
+        } else {
+            "Not logged in"
+        };
         ctx.binary()
             .args(["unlock", mode])
             .env("VAULTWARDEN_PASSWORD", "test-value")
             .assert()
             .failure()
-            .stderr(predicate::str::contains("--password is only valid").not());
+            .stderr(predicate::str::contains(error));
     }
     Ok(())
 }

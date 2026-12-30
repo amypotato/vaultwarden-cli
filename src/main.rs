@@ -556,7 +556,7 @@ impl TryFrom<UnlockCommand> for UnlockAction {
         use commands::UnlockMethod;
         use zeroize::Zeroizing;
 
-        let password = command.password.map(Zeroizing::new);
+        let supplied_password = command.password.map(Zeroizing::new);
         let modes = [
             command.enable_touch_id,
             command.disable_touch_id,
@@ -568,7 +568,7 @@ impl TryFrom<UnlockCommand> for UnlockAction {
             "Choose only one of --enable-touch-id, --disable-touch-id, --touch-id or --password-prompt"
         );
         anyhow::ensure!(
-            password.is_none()
+            supplied_password.is_none()
                 || !(command.touch_id || command.password_prompt || command.disable_touch_id),
             "--password is only valid for plain unlock or --enable-touch-id"
         );
@@ -583,15 +583,15 @@ impl TryFrom<UnlockCommand> for UnlockAction {
         }
 
         // Explicit biometric and password-prompt modes never read the environment.
-        let password = password.or_else(|| {
+        let resolved_password = supplied_password.or_else(|| {
             std::env::var("VAULTWARDEN_PASSWORD")
                 .ok()
                 .map(Zeroizing::new)
         });
         Ok(Self::Unlock(if command.enable_touch_id {
-            UnlockMethod::EnableTouchId(password)
+            UnlockMethod::EnableTouchId(resolved_password)
         } else {
-            UnlockMethod::Auto(password)
+            UnlockMethod::Auto(resolved_password)
         }))
     }
 }
@@ -1181,6 +1181,37 @@ mod tests {
         assert_eq!(server, Some("https://example.com".to_string()));
         assert_eq!(client_id, None);
         assert_eq!(client_secret, None);
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_unlock_modes_select_the_requested_action() -> Result<()> {
+        use commands::UnlockMethod;
+
+        let action = |flag: &str| -> Result<UnlockAction> {
+            let cli = Cli::from_args(&["vaultwarden-cli"], &["unlock", flag])
+                .map_err(|e| anyhow::anyhow!("parse cli: {}", e.output))?;
+            let Commands::Unlock(command) = cli.command else {
+                anyhow::bail!("expected unlock");
+            };
+            command.try_into()
+        };
+        assert!(matches!(
+            action("--touch-id")?,
+            UnlockAction::Unlock(UnlockMethod::TouchId)
+        ));
+        assert!(matches!(
+            action("--password-prompt")?,
+            UnlockAction::Unlock(UnlockMethod::PasswordPrompt)
+        ));
+        assert!(matches!(
+            action("--disable-touch-id")?,
+            UnlockAction::DisableTouchId
+        ));
+        assert!(matches!(
+            action("--enable-touch-id")?,
+            UnlockAction::Unlock(UnlockMethod::EnableTouchId(_))
+        ));
         Ok(())
     }
 
