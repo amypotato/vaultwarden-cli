@@ -257,7 +257,7 @@ fn install_vault_keys(config: &mut Config, crypto_keys: CryptoKeys) {
 }
 
 #[cfg(test)]
-mod tests {
+mod authentication_tests {
     use super::*;
     use crate::commands::lock;
 
@@ -332,3 +332,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;
