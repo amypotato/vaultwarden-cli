@@ -19,8 +19,10 @@ pub use credentials::{
 };
 mod session;
 mod session_lock;
+mod vault_binding;
 pub use session::{LoggedInLocked, LoggedInUnlocked, LoggedOut, Session, SessionState};
 pub(crate) use session_lock::SessionLock;
+pub use vault_binding::VaultBinding;
 
 use crate::crypto::{CryptoKeys, KdfIterations};
 use crate::models::OrgId;
@@ -562,25 +564,6 @@ impl Config {
             self.save_tokens()?;
         }
         Ok(())
-    }
-
-    /// Identify the vault whose keys may be reused across token refreshes.
-    /// The domain is part of the original Touch ID enrollment format.
-    ///
-    /// # Errors
-    /// Returns an error if the identity cannot be serialized.
-    pub fn vault_binding(&self) -> Result<[u8; 32]> {
-        use sha2::{Digest, Sha256};
-
-        let identity = (
-            "vaultwarden-cli/touch-id/v1",
-            &self.server,
-            &self.client_id,
-            &self.email,
-            self.kdf_iterations.unwrap_or_default(),
-            &self.encrypted_key,
-        );
-        Ok(Sha256::digest(serde_json::to_vec(&identity)?).into())
     }
 
     /// Clear all session state and persist the reset config.

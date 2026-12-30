@@ -1,7 +1,8 @@
 //! Keyring entries and legacy file storage for credentials.
 use super::{
-    ALLOW_INSECURE_KEY_FILE_ENV, Config, emit_warning, insecure_key_file_fallback_allowed,
-    set_secure_dir_permissions, set_secure_file_permissions, write_secure,
+    ALLOW_INSECURE_KEY_FILE_ENV, Config, VaultBinding, emit_warning,
+    insecure_key_file_fallback_allowed, set_secure_dir_permissions, set_secure_file_permissions,
+    write_secure,
 };
 use crate::{crypto::CryptoKeys, models::OrgId};
 use anyhow::{Context, Result};
@@ -504,7 +505,7 @@ struct KeyData {
 
 #[derive(Serialize, Deserialize)]
 struct SavedTokens<T = String> {
-    vault: Option<[u8; 32]>,
+    vault: Option<VaultBinding>,
     access_token: T,
     refresh_token: Option<T>,
     token_expiry: Option<i64>,
@@ -512,7 +513,7 @@ struct SavedTokens<T = String> {
 
 #[derive(Serialize, Deserialize, Default)]
 struct SavedKeys {
-    vault: Option<[u8; 32]>,
+    vault: Option<VaultBinding>,
     user_keys: Option<KeyData>,
     #[serde(default)]
     org_keys: HashMap<String, KeyData>,

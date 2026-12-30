@@ -25,7 +25,7 @@ fn binding(config: &Config) -> Result<[u8; BINDING_BYTES]> {
     config.server.as_deref().context("Missing server")?;
     config.client_id.as_deref().context("Missing client ID")?;
     config.email.as_deref().context("Missing email")?;
-    config.vault_binding()
+    Ok(*config.vault_binding()?.as_bytes())
 }
 
 pub fn enroll(config: &Config, keys: &CryptoKeys) -> Result<Vec<u8>> {
