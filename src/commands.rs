@@ -4656,6 +4656,53 @@ mod tests {
             Ok(())
         }
 
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn corrupt_enrollment_allows_password_recovery_without_replacement() -> Result<()> {
+            let _guard = tokio_test::block_on(ENV_LOCK.lock());
+            let _keyring = crate::KEYRING_TEST_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _mock = MockKeyring::install()?;
+            let temp = tempfile::tempdir()?;
+            let _dir = set_temp_config_dir(&temp);
+            let email = "test@example.com";
+            let config = Config {
+                server: Some("https://vault.example".into()),
+                access_token: Some("token".into()),
+                client_id: Some("recovery-test".into()),
+                email: Some(email.into()),
+                encrypted_key: Some(encrypt_symmetric_key_for_test(
+                    &[7; 64],
+                    "test-password",
+                    email,
+                    1000,
+                )?),
+                kdf_iterations: KdfIterations::new(1000),
+                ..Config::default()
+            };
+            config.save()?;
+            config.save_touch_id(b"broken")?;
+            let opts = CommandOptions::default();
+            let denied = tokio_test::block_on(unlock_with_method(UnlockMethod::TouchId, &opts));
+            assert!(
+                denied
+                    .err()
+                    .context("unexpected unlock")?
+                    .to_string()
+                    .contains("--password-prompt")
+            );
+            assert!(!Config::load()?.is_unlocked());
+            tokio_test::block_on(unlock(Some("test-password".into()), &opts))?;
+            assert!(Config::load()?.is_unlocked());
+            assert_eq!(
+                config.touch_id_record()?.as_deref(),
+                Some(b"broken".as_slice())
+            );
+            assert!(!Config::keys_path()?.exists());
+            Ok(())
+        }
+
         #[tokio::test]
         async fn test_unlock_fails_with_wrong_password() -> anyhow::Result<()> {
             let _guard = ENV_LOCK.lock().await;

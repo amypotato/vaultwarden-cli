@@ -294,9 +294,10 @@ mod tests {
         }
         .save()?;
 
-        let pending = Config::load_auth_session()?.config;
+        let mut pending = Config::load_auth_session()?.config;
+        pending.crypto_keys = Some(CryptoKeys::from_key_bytes([1; 32], [2; 32]));
         lock()?;
-        assert!(guard_unlock(&pending).await.is_err());
+        assert!(commit_unlock(pending, KeySource::Password).await.is_err());
         let fresh = Config::load_auth_session()?.config;
         drop(guard_unlock(&fresh).await?);
         assert!(!Config::load()?.is_unlocked());
