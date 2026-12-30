@@ -20,9 +20,6 @@ pub fn install_rustls_crypto_provider() {
 }
 
 #[cfg(test)]
-pub(crate) static KEYRING_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-#[cfg(test)]
 mod tests {
     #[test]
     fn install_rustls_crypto_provider_selects_post_quantum_aws_lc_rs_group() -> anyhow::Result<()> {

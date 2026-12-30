@@ -2580,6 +2580,7 @@ fn logout_loaded_config(mut config: Config) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::mock_keyring::{MockKeyring, fail_next_keyring_call, mock_entry};
     use crate::models::{CipherId, LoginData, UserId};
     use std::time::Duration;
     use tokio::sync::Mutex;
@@ -3818,56 +3819,12 @@ mod tests {
         }
     }
 
-    struct MockKeyring {
-        previous: Option<std::sync::Arc<keyring_core::CredentialStore>>,
-    }
-
-    impl MockKeyring {
-        fn install() -> anyhow::Result<Self> {
-            let previous = keyring_core::unset_default_store();
-            keyring_core::set_default_store(anyhow::Context::context(
-                keyring_core::mock::Store::new(),
-                "unwrap",
-            )?);
-            Ok(Self { previous })
-        }
-    }
-
-    impl Drop for MockKeyring {
-        fn drop(&mut self) {
-            if let Some(previous) = self.previous.take() {
-                keyring_core::set_default_store(previous);
-            } else {
-                keyring_core::unset_default_store();
-            }
-        }
-    }
-
     // Tests for status, lock, and logout commands
     mod command_state_tests {
         use super::*;
 
         fn set_temp_config_dir(temp_dir: &tempfile::TempDir) -> config::ConfigDirOverride {
             Config::scoped_config_dir_override_for_thread(temp_dir.path().join("vaultwarden-cli"))
-        }
-
-        fn mock_entry(user: &str) -> anyhow::Result<keyring_core::Entry> {
-            anyhow::Context::context(
-                keyring_core::Entry::new("vaultwarden-cli", user),
-                "mock keyring entry should be created",
-            )
-        }
-
-        fn fail_next_keyring_call(entry: &keyring_core::Entry) -> anyhow::Result<()> {
-            let mock = anyhow::Context::context(
-                entry.as_any().downcast_ref::<keyring_core::mock::Cred>(),
-                "entry should come from mock keyring",
-            )?;
-            mock.set_error(keyring_core::Error::Invalid(
-                "delete".to_string(),
-                "simulated failure".to_string(),
-            ));
-            Ok(())
         }
 
         #[tokio::test]
@@ -3884,6 +3841,7 @@ mod tests {
         #[tokio::test]
         async fn test_status_when_logged_in_locked() -> anyhow::Result<()> {
             let _guard = ENV_LOCK.lock().await;
+            let _mock = MockKeyring::install()?;
             let temp_dir = anyhow::Context::context(tempfile::TempDir::new(), "unwrap")?;
             let _config_dir_override = set_temp_config_dir(&temp_dir);
 
@@ -3905,6 +3863,7 @@ mod tests {
         #[tokio::test]
         async fn test_status_when_logged_in_unlocked() -> anyhow::Result<()> {
             let _guard = ENV_LOCK.lock().await;
+            let _mock = MockKeyring::install()?;
             let temp_dir = anyhow::Context::context(tempfile::TempDir::new(), "unwrap")?;
             let _config_dir_override = set_temp_config_dir(&temp_dir);
 
@@ -3971,10 +3930,7 @@ mod tests {
         #[tokio::test]
         async fn test_lock_reports_keyring_delete_failure() -> anyhow::Result<()> {
             let _guard = ENV_LOCK.lock().await;
-            let _keyring_guard = crate::KEYRING_TEST_LOCK
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let _mock_keyring = MockKeyring::install()?;
+            let _mock = MockKeyring::install()?;
             let entry = mock_entry("client-lock-fail:keys")?;
             anyhow::Context::context(entry.set_password("saved keys"), "unwrap")?;
             fail_next_keyring_call(&entry)?;
@@ -4032,10 +3988,7 @@ mod tests {
         #[tokio::test]
         async fn test_logout_clears_config_and_keys() -> anyhow::Result<()> {
             let _guard = ENV_LOCK.lock().await;
-            let _keyring_guard = crate::KEYRING_TEST_LOCK
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let _mock_keyring = MockKeyring::install()?;
+            let _mock = MockKeyring::install()?;
             let temp_dir = anyhow::Context::context(tempfile::TempDir::new(), "unwrap")?;
             let _config_dir_override = set_temp_config_dir(&temp_dir);
 
@@ -4080,10 +4033,7 @@ mod tests {
         #[tokio::test]
         async fn test_logout_reports_client_secret_delete_failure() -> anyhow::Result<()> {
             let _guard = ENV_LOCK.lock().await;
-            let _keyring_guard = crate::KEYRING_TEST_LOCK
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let _mock_keyring = MockKeyring::install()?;
+            let _mock = MockKeyring::install()?;
             let entry = mock_entry("client-logout-fail")?;
             anyhow::Context::context(entry.set_password("client secret"), "unwrap")?;
             fail_next_keyring_call(&entry)?;
@@ -4152,9 +4102,14 @@ mod tests {
                 .await;
         }
 
-        #[tokio::test]
-        async fn test_login_success_with_provided_credentials() -> anyhow::Result<()> {
-            let _guard = ENV_LOCK.lock().await;
+        #[test]
+        fn test_login_success_with_provided_credentials() -> Result<()> {
+            let _guard = tokio_test::block_on(ENV_LOCK.lock());
+            let _mock = MockKeyring::install()?;
+            tokio_test::block_on(login_with_provided_credentials())
+        }
+
+        async fn login_with_provided_credentials() -> Result<()> {
             let temp_dir = anyhow::Context::context(tempfile::TempDir::new(), "unwrap")?;
             let _config_dir_override = set_temp_config_dir(&temp_dir);
 
@@ -4398,9 +4353,6 @@ mod tests {
         #[test]
         fn test_login_uses_existing_config_server_and_client_id() -> Result<()> {
             let _guard = tokio_test::block_on(ENV_LOCK.lock());
-            let _keyring_guard = crate::KEYRING_TEST_LOCK
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let _mock = MockKeyring::install()?;
             tokio_test::block_on(login_with_missing_tokens())
         }
@@ -4660,9 +4612,6 @@ mod tests {
         #[test]
         fn corrupt_enrollment_allows_password_recovery_without_replacement() -> Result<()> {
             let _guard = tokio_test::block_on(ENV_LOCK.lock());
-            let _keyring = crate::KEYRING_TEST_LOCK
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let _mock = MockKeyring::install()?;
             let temp = tempfile::tempdir()?;
             let _dir = set_temp_config_dir(&temp);

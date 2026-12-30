@@ -13,6 +13,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
+#[cfg(test)]
+pub(crate) mod mock_keyring;
 mod session_lock;
 pub(crate) use session_lock::SessionLock;
 
@@ -1445,49 +1447,7 @@ pub fn delete_client_secret(client_id: &str) -> Result<()> {
 mod tests {
     use super::*;
 
-    struct MockKeyring {
-        previous: Option<std::sync::Arc<keyring_core::CredentialStore>>,
-    }
-
-    impl MockKeyring {
-        fn install() -> anyhow::Result<Self> {
-            let previous = keyring_core::unset_default_store();
-            keyring_core::set_default_store(anyhow::Context::context(
-                keyring_core::mock::Store::new(),
-                "unwrap",
-            )?);
-            Ok(Self { previous })
-        }
-    }
-
-    impl Drop for MockKeyring {
-        fn drop(&mut self) {
-            if let Some(previous) = self.previous.take() {
-                keyring_core::set_default_store(previous);
-            } else {
-                keyring_core::unset_default_store();
-            }
-        }
-    }
-
-    fn mock_entry(user: &str) -> anyhow::Result<Entry> {
-        anyhow::Context::context(
-            Entry::new("vaultwarden-cli", user),
-            "mock keyring entry should be created",
-        )
-    }
-
-    fn fail_next_keyring_call(entry: &Entry) -> anyhow::Result<()> {
-        let mock = anyhow::Context::context(
-            entry.as_any().downcast_ref::<keyring_core::mock::Cred>(),
-            "entry should come from mock keyring",
-        )?;
-        mock.set_error(KeyringError::Invalid(
-            "delete".to_string(),
-            "simulated failure".to_string(),
-        ));
-        Ok(())
-    }
+    use super::mock_keyring::{MockKeyring, fail_next_keyring_call, mock_entry};
 
     // Config state tests
     mod config_state_tests {
@@ -1745,9 +1705,6 @@ mod tests {
 
         #[test]
         fn shared_client_id_cannot_reuse_credentials_on_another_server() -> Result<()> {
-            let _guard = crate::KEYRING_TEST_LOCK
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let _mock = MockKeyring::install()?;
             let temp = tempfile::tempdir()?;
             let mut original = Config {
@@ -1779,10 +1736,7 @@ mod tests {
 
         #[test]
         fn store_and_get_client_secret_round_trip() -> anyhow::Result<()> {
-            let _keyring_guard = crate::KEYRING_TEST_LOCK
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let _mock_keyring = MockKeyring::install()?;
+            let _mock = MockKeyring::install()?;
             anyhow::Context::context(
                 store_client_secret("client-secret-roundtrip", "stored-secret"),
                 "storing a client secret should succeed",
@@ -1797,10 +1751,7 @@ mod tests {
 
         #[test]
         fn get_client_secret_reports_missing_entry() -> anyhow::Result<()> {
-            let _keyring_guard = crate::KEYRING_TEST_LOCK
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let _mock_keyring = MockKeyring::install()?;
+            let _mock = MockKeyring::install()?;
             let err = anyhow::Context::context(
                 get_client_secret("client-secret-absent").err(),
                 "missing client secret must be reported",
@@ -1818,9 +1769,6 @@ mod tests {
 
         #[test]
         fn saved_keys_reject_unbound_and_wrong_vault_records() -> Result<()> {
-            let _guard = crate::KEYRING_TEST_LOCK
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let _mock = MockKeyring::install()?;
             let temp = tempfile::tempdir()?;
             let mut config = Config {
@@ -1851,9 +1799,6 @@ mod tests {
 
         #[test]
         fn clear_removes_real_entries_before_forgetting_client_id() -> Result<()> {
-            let _guard = crate::KEYRING_TEST_LOCK
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let _mock = MockKeyring::install()?;
             let temp = tempfile::tempdir()?;
             let id = "cleanup-test";
@@ -1897,9 +1842,6 @@ mod tests {
         #[cfg(target_os = "macos")]
         #[test]
         fn enrollment_rolls_back_if_session_storage_fails() -> Result<()> {
-            let _guard = crate::KEYRING_TEST_LOCK
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let _mock = MockKeyring::install()?;
             let temp = tempfile::tempdir()?;
             let config = Config {
@@ -1931,9 +1873,6 @@ mod tests {
         #[cfg(target_os = "macos")]
         #[test]
         fn failed_biometric_persistence_never_writes_plaintext() -> Result<()> {
-            let _guard = crate::KEYRING_TEST_LOCK
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let _mock = MockKeyring::install()?;
             let temp = tempfile::tempdir()?;
             let id = "test-biometric";
@@ -1956,10 +1895,7 @@ mod tests {
 
         #[test]
         fn delete_saved_keys_ignores_missing_keyring_entry() -> anyhow::Result<()> {
-            let _keyring_guard = crate::KEYRING_TEST_LOCK
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let _mock_keyring = MockKeyring::install()?;
+            let _mock = MockKeyring::install()?;
             let config = Config {
                 client_id: Some("client-keys-missing".to_string()),
                 ..Default::default()
@@ -1974,10 +1910,7 @@ mod tests {
 
         #[test]
         fn delete_saved_keys_reports_keyring_delete_failure() -> anyhow::Result<()> {
-            let _keyring_guard = crate::KEYRING_TEST_LOCK
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let _mock_keyring = MockKeyring::install()?;
+            let _mock = MockKeyring::install()?;
             let entry = mock_entry("client-keys-fail:keys")?;
             anyhow::Context::context(entry.set_password("saved keys"), "unwrap")?;
             fail_next_keyring_call(&entry)?;
@@ -2002,10 +1935,7 @@ mod tests {
 
         #[test]
         fn delete_saved_tokens_reports_keyring_delete_failure() -> anyhow::Result<()> {
-            let _keyring_guard = crate::KEYRING_TEST_LOCK
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let _mock_keyring = MockKeyring::install()?;
+            let _mock = MockKeyring::install()?;
             let entry = mock_entry("client-tokens-fail:tokens")?;
             anyhow::Context::context(entry.set_password("saved tokens"), "unwrap")?;
             fail_next_keyring_call(&entry)?;
@@ -2030,10 +1960,7 @@ mod tests {
 
         #[test]
         fn delete_client_secret_ignores_missing_keyring_entry() -> anyhow::Result<()> {
-            let _keyring_guard = crate::KEYRING_TEST_LOCK
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let _mock_keyring = MockKeyring::install()?;
+            let _mock = MockKeyring::install()?;
 
             anyhow::Context::context(
                 delete_client_secret("client-secret-missing"),
@@ -2044,10 +1971,7 @@ mod tests {
 
         #[test]
         fn delete_client_secret_reports_keyring_delete_failure() -> anyhow::Result<()> {
-            let _keyring_guard = crate::KEYRING_TEST_LOCK
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let _mock_keyring = MockKeyring::install()?;
+            let _mock = MockKeyring::install()?;
             let entry = mock_entry("client-secret-fail")?;
             anyhow::Context::context(entry.set_password("client secret"), "unwrap")?;
             fail_next_keyring_call(&entry)?;
