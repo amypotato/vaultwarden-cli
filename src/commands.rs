@@ -4,10 +4,11 @@
 // See docs/clone-density.md for the audit and per-site justification.
 
 use anyhow::{Context, Result};
-use fs4::FileExt as Fs4FileExt;
 use regex::Regex;
 use std::collections::{BTreeSet, HashMap};
-use std::fs::{self, File, OpenOptions};
+use std::fs;
+#[cfg(unix)]
+use std::fs::{File, OpenOptions};
 use std::io::{self, IsTerminal, Write};
 use std::process::{Command, ExitStatus};
 use std::str::FromStr;
@@ -60,45 +61,12 @@ fn token_expiry_from_lifetime(now: i64, expires_in: i64) -> Result<i64> {
 use crate::api::{ApiClient, HttpPolicy};
 use crate::config::{
     self, Config, KeyPersistenceOutcome, LoggedInLocked, LoggedInUnlocked, LoggedOut, Session,
+    SessionLock,
 };
 use crate::crypto::{CryptoKeys, KdfIterations, MasterKey};
 use crate::models::{
     Cipher, CipherData, CipherOutput, CipherType, CollectionId, FieldOutput, FolderId, OrgId,
 };
-
-struct TokenRefreshLock {
-    _file: File,
-}
-
-async fn acquire_token_refresh_lock(config: &Config) -> Result<TokenRefreshLock> {
-    let path = config.token_refresh_lock_file_path()?;
-    tokio::task::spawn_blocking(move || acquire_token_refresh_lock_blocking(&path))
-        .await
-        .context("Token refresh lock task failed")?
-}
-
-fn acquire_token_refresh_lock_blocking(path: &std::path::Path) -> Result<TokenRefreshLock> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("Failed to create config directory {}", parent.display()))?;
-    }
-    let mut options = OpenOptions::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    let file = options
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)
-        .with_context(|| format!("Failed to open token refresh lock at {}", path.display()))?;
-    Fs4FileExt::lock(&file)
-        .with_context(|| format!("Failed to lock token refresh state at {}", path.display()))?;
-    Ok(TokenRefreshLock { _file: file })
-}
 
 /// Policy for plaintext JSON output when stdout is not a terminal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -297,7 +265,8 @@ pub async fn login(
     // move into the config instead of being cloned for the sync request.
     let sync_response = api.sync(&token_response.access_token).await?;
 
-    let _guard = acquire_token_refresh_lock(config).await?;
+    let guard = SessionLock::acquire(config).await?;
+    config.session_revision = guard.invalidate()?;
     #[cfg(target_os = "macos")]
     let previous = Config::load_auth_session()?;
     #[cfg(target_os = "macos")]
@@ -386,9 +355,10 @@ pub fn disable_touch_id() -> Result<()> {
     anyhow::bail!("Touch ID requires macOS");
     #[cfg(target_os = "macos")]
     {
-        let _guard = acquire_token_refresh_lock_blocking(&Config::token_refresh_lock_path()?)?;
+        let guard = SessionLock::blocking(&Config::token_refresh_lock_path()?)?;
         let config = Config::load_auth_session()?.config;
         anyhow::ensure!(config.client_id.is_some(), "Not logged in.");
+        guard.invalidate()?;
         config.delete_touch_id()?;
         println!("Touch ID disabled.");
         Ok(())
@@ -423,7 +393,8 @@ pub async fn unlock_with_method(
         UnlockMethod::EnableTouchId(password) => {
             let keys = password_unlock(&config, password)?;
             let record = crate::touch_id::enroll(&config, &keys)?;
-            let _guard = guard_unlock(&config).await?;
+            let guard = guard_unlock(&config).await?;
+            config.session_revision = guard.invalidate()?;
             config.save_touch_id(&record)?;
             println!("Touch ID enabled.");
             return finish_biometric_unlock(config, keys);
@@ -467,15 +438,17 @@ pub async fn unlock_with_method(
 
 // Do not block lock/logout while the user is at a prompt. Recheck the
 // account under the same file lock as login, logout and token refresh.
-async fn guard_unlock(config: &Config) -> Result<TokenRefreshLock> {
-    let guard = acquire_token_refresh_lock(config).await?;
-    let current = Config::load_auth_session()?.require_logged_in()?;
+async fn guard_unlock(config: &Config) -> Result<SessionLock> {
+    let guard = SessionLock::acquire(config).await?;
+    let current = config.reload_auth()?;
     anyhow::ensure!(
-        current.client_id == config.client_id
+        current.is_logged_in()
+            && current.session_revision == config.session_revision
+            && current.client_id == config.client_id
             && current.server == config.server
             && current.access_token == config.access_token
             && current.encrypted_key == config.encrypted_key,
-        "Login changed during unlock. Please try again."
+        "Session changed during unlock. Please try again."
     );
     Ok(guard)
 }
@@ -565,8 +538,9 @@ fn install_vault_keys(config: &mut Config, crypto_keys: CryptoKeys) {
 ///
 /// Returns an error if not logged in or saved keys cannot be removed.
 pub fn lock() -> Result<Session<LoggedInLocked>> {
-    let _guard = acquire_token_refresh_lock_blocking(&Config::token_refresh_lock_path()?)?;
-    let session = Config::load_auth_session()?;
+    let guard = SessionLock::blocking(&Config::token_refresh_lock_path()?)?;
+    let mut session = Config::load_auth_session()?;
+    session.config.session_revision = guard.invalidate()?;
     // Even an unavailable token must not prevent clearing the active keys.
     session.config.delete_saved_keys()?;
     let locked = session.require_logged_in()?;
@@ -581,7 +555,7 @@ pub fn lock() -> Result<Session<LoggedInLocked>> {
 /// Returns an error if the session cannot be loaded, the stored client
 /// secret cannot be deleted, or the config cannot be cleared.
 pub fn logout() -> Result<Session<LoggedOut>> {
-    let _guard = acquire_token_refresh_lock_blocking(&Config::token_refresh_lock_path()?)?;
+    let guard = SessionLock::blocking(&Config::token_refresh_lock_path()?)?;
     let session = Config::load_auth_session()?;
     let mut config = session.config;
     // Try logging out - if not logged in, just return success
@@ -590,7 +564,7 @@ pub fn logout() -> Result<Session<LoggedOut>> {
         if let Some(client_id) = &config.client_id {
             config::delete_client_secret(client_id)?;
         }
-        config.clear()?;
+        config.clear_locked(&guard)?;
         println!("Logged out successfully.");
     } else {
         println!("Not currently logged in.");
@@ -648,7 +622,7 @@ async fn ensure_valid_token(config: &mut Config, http_policy: HttpPolicy) -> Res
             .context("Not logged in. Please run 'vaultwarden-cli login' first.");
     }
 
-    let _lock = acquire_token_refresh_lock(config).await?;
+    let _lock = SessionLock::acquire(config).await?;
     config.load_saved_tokens()?;
 
     if !token_needs_refresh(config)? {
@@ -2904,33 +2878,24 @@ mod tests {
         }
     }
 
-    mod token_refresh_lock_tests {
-        use super::*;
-
-        #[test]
-        fn dropping_lock_releases_exclusive_flock() -> anyhow::Result<()> {
-            let temp_dir = anyhow::Context::context(tempfile::TempDir::new(), "unwrap")?;
-            let path = temp_dir.path().join("refresh.lock");
-            let lock =
-                anyhow::Context::context(acquire_token_refresh_lock_blocking(&path), "unwrap")?;
-            let probe = anyhow::Context::context(
-                OpenOptions::new().read(true).write(true).open(&path),
-                "unwrap",
-            )?;
-
-            assert!(
-                Fs4FileExt::try_lock(&probe).is_err(),
-                "lock must stay held while TokenRefreshLock lives"
-            );
-
-            drop(lock);
-
-            assert!(
-                Fs4FileExt::try_lock(&probe).is_ok(),
-                "dropping TokenRefreshLock must release the flock"
-            );
-            Ok(())
+    #[tokio::test]
+    async fn lock_invalidates_pending_unlock_even_when_already_locked() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let _dir = Config::scoped_config_dir_override_for_thread(temp.path());
+        Config {
+            server: Some("https://vault.example".into()),
+            access_token: Some("test-token".into()),
+            ..Config::default()
         }
+        .save()?;
+
+        let pending = Config::load_auth_session()?.config;
+        lock()?;
+        assert!(guard_unlock(&pending).await.is_err());
+        let fresh = Config::load_auth_session()?.config;
+        drop(guard_unlock(&fresh).await?);
+        assert!(!Config::load()?.is_unlocked());
+        Ok(())
     }
 
     mod output_format_display_tests {

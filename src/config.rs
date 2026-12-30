@@ -12,6 +12,9 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+mod session_lock;
+pub(crate) use session_lock::SessionLock;
+
 use crate::crypto::{CryptoKeys, KdfIterations};
 use crate::models::OrgId;
 
@@ -423,9 +426,10 @@ impl Session<LoggedInUnlocked> {
     ///
     /// Returns an error if the saved keys cannot be deleted.
     pub fn lock(self) -> Result<Session<LoggedInLocked>> {
-        self.config.delete_saved_keys()?;
-        // Create a new Config with keys cleared
         let mut config = self.config;
+        let guard = SessionLock::blocking(&config.token_refresh_lock_file_path()?)?;
+        config.session_revision = guard.invalidate()?;
+        config.delete_saved_keys()?;
         config.crypto_keys = None;
         config.org_crypto_keys = HashMap::new();
         Ok(Session {
@@ -486,6 +490,10 @@ pub struct Config {
     #[serde(skip)]
     #[doc(hidden)]
     pub config_dir_override: Option<PathBuf>,
+    /// Snapshot taken before reading credentials, used to reject stale session writes.
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub session_revision: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -607,13 +615,19 @@ impl Config {
         })
     }
 
+    pub(crate) fn reload_auth(&self) -> Result<Self> {
+        Self::read_config(self.effective_config_dir()?, KeyLoading::Skip)
+    }
+
     fn read_config(config_dir: PathBuf, keys: KeyLoading) -> Result<Self> {
+        let revision = session_lock::revision(&config_dir)?;
         let path = config_dir.join("config.json");
         if path.exists() {
             let content = fs::read_to_string(&path)
                 .with_context(|| format!("Failed to read config from {}", path.display()))?;
             let mut config: Self =
                 serde_json::from_str(&content).context("Failed to parse config")?;
+            config.session_revision = revision;
             config.config_dir_override = Some(config_dir);
 
             // Try to load saved keys. A genuinely absent entry falls back to
@@ -640,7 +654,11 @@ impl Config {
 
             Ok(config)
         } else {
-            Ok(Self::default().with_config_dir(config_dir))
+            Ok(Self {
+                session_revision: revision,
+                ..Self::default()
+            }
+            .with_config_dir(config_dir))
         }
     }
 
@@ -1160,6 +1178,12 @@ impl Config {
     /// Returns an error if the saved keys or tokens cannot be deleted, or the
     /// config cannot be saved.
     pub fn clear(&mut self) -> Result<()> {
+        let guard = SessionLock::blocking(&self.token_refresh_lock_file_path()?)?;
+        self.clear_locked(&guard)
+    }
+
+    pub(crate) fn clear_locked(&mut self, guard: &SessionLock) -> Result<()> {
+        self.session_revision = guard.invalidate()?;
         // All Keychain lookups need the original account identifier.
         self.delete_saved_keys()?;
         #[cfg(target_os = "macos")]
