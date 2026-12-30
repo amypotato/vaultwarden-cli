@@ -636,10 +636,13 @@ fn write_vault_state(config_dir: &std::path::Path, state: &VaultState<'_>) -> Re
     )?;
 
     // keys.json (vault unlocked by default in provisioned env)
+    let config: vaultwarden_cli::config::Config =
+        serde_json::from_slice(&std::fs::read(config_dir.join("config.json"))?)?;
     write_secret_file(
         &config_dir.join("keys.json"),
         &format!(
-            r#"{{"user_keys":{{"enc_key":"{}","mac_key":"{}"}},"org_keys":{{}}}}"#,
+            r#"{{"vault":{},"user_keys":{{"enc_key":"{}","mac_key":"{}"}},"org_keys":{{}}}}"#,
+            serde_json::to_string(&config.vault_binding()?)?,
             BASE64.encode(state.user_keys.enc_key_bytes()),
             BASE64.encode(state.user_keys.mac_key_bytes()),
         ),

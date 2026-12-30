@@ -288,6 +288,8 @@ Placeholders use the format `((name.component))` where:
 
 ### Session Management
 
+Saved vault keys are tied to the server, account and encrypted vault key. After upgrading from a version that saved unbound keys, run `unlock` once to start a new session.
+
 ```bash
 # Check current status
 vaultwarden-cli status

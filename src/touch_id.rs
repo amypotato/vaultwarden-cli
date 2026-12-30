@@ -4,7 +4,6 @@
 use crate::config::Config;
 use crate::crypto::CryptoKeys;
 use anyhow::{Context, Result, bail, ensure};
-use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 const MAX_RECORD: usize = 8192;
@@ -21,15 +20,10 @@ fn binding(config: &Config) -> Result<[u8; 32]> {
         encrypted.split('|').count() == 3,
         "Touch ID requires an authenticated vault key"
     );
-    let identity = (
-        "vaultwarden-cli/touch-id/v1",
-        config.server.as_deref().context("Missing server")?,
-        config.client_id.as_deref().context("Missing client ID")?,
-        config.email.as_deref().context("Missing email")?,
-        config.kdf_iterations.unwrap_or_default(),
-        encrypted,
-    );
-    Ok(Sha256::digest(serde_json::to_vec(&identity)?).into())
+    config.server.as_deref().context("Missing server")?;
+    config.client_id.as_deref().context("Missing client ID")?;
+    config.email.as_deref().context("Missing email")?;
+    config.vault_binding()
 }
 
 pub fn enroll(config: &Config, keys: &CryptoKeys) -> Result<Vec<u8>> {

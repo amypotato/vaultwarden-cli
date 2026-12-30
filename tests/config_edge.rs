@@ -371,15 +371,16 @@ fn config_load_saved_keys_accepts_legacy_file_when_insecure_fallback_is_allowed(
     let _unavailable_keyring = unavailable_keyring();
     let _allow_key_file = allow_insecure_key_file_fallback();
     let ctx = TestContext::new()?;
+    let mut config = ctx.scoped_config(Config {
+        client_id: Some("client-id".to_string()),
+        ..Default::default()
+    });
+    ctx.write_config(&config)?;
     anyhow::Context::context(
         ctx.write_saved_user_keys(&CryptoKeys::from_key_bytes([1u8; 32], [2u8; 32])),
         "unwrap",
     )?;
 
-    let mut config = ctx.scoped_config(Config {
-        client_id: Some("client-id".to_string()),
-        ..Default::default()
-    });
     anyhow::Context::context(
         config.load_saved_keys(),
         "legacy file should load when explicitly allowed",
@@ -769,6 +770,11 @@ fn config_load_saved_keys_falls_back_to_legacy_file_when_keyring_read_fails_and_
     let _mock_keyring = mock_keyring()?;
     let _allow_key_file = allow_insecure_key_file_fallback();
     let ctx = TestContext::new()?;
+    let mut config = ctx.scoped_config(Config {
+        client_id: Some("client-readok".to_string()),
+        ..Default::default()
+    });
+    ctx.write_config(&config)?;
     let expected = CryptoKeys::from_key_bytes([1u8; 32], [2u8; 32]);
     anyhow::Context::context(ctx.write_saved_user_keys(&expected), "unwrap")?;
 
@@ -778,10 +784,6 @@ fn config_load_saved_keys_falls_back_to_legacy_file_when_keyring_read_fails_and_
     )?;
     fail_keyring_password(&entry)?;
 
-    let mut config = ctx.scoped_config(Config {
-        client_id: Some("client-readok".to_string()),
-        ..Default::default()
-    });
     anyhow::Context::context(
         config.load_saved_keys(),
         "an explicitly allowed insecure fallback should load the legacy file",

@@ -265,20 +265,6 @@ pub async fn login(
     // move into the config instead of being cloned for the sync request.
     let sync_response = api.sync(&token_response.access_token).await?;
 
-    let guard = SessionLock::acquire(config).await?;
-    config.session_revision = guard.invalidate()?;
-    #[cfg(target_os = "macos")]
-    let previous = Config::load_auth_session()?;
-    #[cfg(target_os = "macos")]
-    if previous.is_logged_in() {
-        previous.delete_saved_keys()?;
-        if previous.client_id.as_ref() != Some(&client_id)
-            || previous.server.as_ref() != Some(&server)
-            || previous.encrypted_key != token_response.key
-        {
-            previous.delete_touch_id()?;
-        }
-    }
     // Stage configuration in memory. Persist only after the post-login sync
     // succeeds, so a token success followed by sync failure cannot leave a
     // partially logged-in session on disk.
@@ -303,6 +289,18 @@ pub async fn login(
     for org in profile.organizations {
         if let Some(key) = org.key {
             config.org_keys.insert(org.id, key);
+        }
+    }
+    let guard = SessionLock::acquire(config).await?;
+    #[cfg(target_os = "macos")]
+    let previous = config.reload_auth()?;
+    config.session_revision = guard.invalidate()?;
+    // Cleanup depends on the persisted identity, even when its tokens are gone.
+    #[cfg(target_os = "macos")]
+    if previous.client_id.is_some() {
+        previous.delete_saved_keys()?;
+        if previous.vault_binding()? != config.vault_binding()? {
+            previous.delete_touch_id()?;
         }
     }
     config.save()?;
@@ -456,11 +454,7 @@ fn current_login(config: &Config) -> Result<Config> {
     anyhow::ensure!(
         current.is_logged_in()
             && current.session_revision == config.session_revision
-            && current.client_id == config.client_id
-            && current.server == config.server
-            && current.email == config.email
-            && current.kdf_iterations == config.kdf_iterations
-            && current.encrypted_key == config.encrypted_key,
+            && current.vault_binding()? == config.vault_binding()?,
         "Session changed. Please try again."
     );
     Ok(current)
@@ -4042,34 +4036,34 @@ mod tests {
         }
     }
 
+    struct MockKeyring {
+        previous: Option<std::sync::Arc<keyring_core::CredentialStore>>,
+    }
+
+    impl MockKeyring {
+        fn install() -> anyhow::Result<Self> {
+            let previous = keyring_core::unset_default_store();
+            keyring_core::set_default_store(anyhow::Context::context(
+                keyring_core::mock::Store::new(),
+                "unwrap",
+            )?);
+            Ok(Self { previous })
+        }
+    }
+
+    impl Drop for MockKeyring {
+        fn drop(&mut self) {
+            if let Some(previous) = self.previous.take() {
+                keyring_core::set_default_store(previous);
+            } else {
+                keyring_core::unset_default_store();
+            }
+        }
+    }
+
     // Tests for status, lock, and logout commands
     mod command_state_tests {
         use super::*;
-
-        struct MockKeyring {
-            previous: Option<std::sync::Arc<keyring_core::CredentialStore>>,
-        }
-
-        impl MockKeyring {
-            fn install() -> anyhow::Result<Self> {
-                let previous = keyring_core::unset_default_store();
-                keyring_core::set_default_store(anyhow::Context::context(
-                    keyring_core::mock::Store::new(),
-                    "unwrap",
-                )?);
-                Ok(Self { previous })
-            }
-        }
-
-        impl Drop for MockKeyring {
-            fn drop(&mut self) {
-                if let Some(previous) = self.previous.take() {
-                    keyring_core::set_default_store(previous);
-                } else {
-                    keyring_core::unset_default_store();
-                }
-            }
-        }
 
         fn set_temp_config_dir(temp_dir: &tempfile::TempDir) -> config::ConfigDirOverride {
             Config::scoped_config_dir_override_for_thread(temp_dir.path().join("vaultwarden-cli"))
@@ -4619,9 +4613,17 @@ mod tests {
             Ok(())
         }
 
-        #[tokio::test]
-        async fn test_login_uses_existing_config_server_and_client_id() -> anyhow::Result<()> {
-            let _guard = ENV_LOCK.lock().await;
+        #[test]
+        fn test_login_uses_existing_config_server_and_client_id() -> Result<()> {
+            let _guard = tokio_test::block_on(ENV_LOCK.lock());
+            let _keyring_guard = crate::KEYRING_TEST_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _mock = MockKeyring::install()?;
+            tokio_test::block_on(login_with_missing_tokens())
+        }
+
+        async fn login_with_missing_tokens() -> Result<()> {
             let temp_dir = anyhow::Context::context(tempfile::TempDir::new(), "unwrap")?;
             let _config_dir_override = set_temp_config_dir(&temp_dir);
 
@@ -4633,6 +4635,15 @@ mod tests {
                 ..Default::default()
             };
             anyhow::Context::context(existing.save(), "unwrap")?;
+
+            #[cfg(target_os = "macos")]
+            let keys = {
+                let entry = keyring_core::Entry::new("vaultwarden-cli", "existing-client:keys")?;
+                entry.set_password("stale keys")?;
+                entry
+            };
+            #[cfg(target_os = "macos")]
+            existing.save_touch_id(b"stale enrollment")?;
 
             Mock::given(method("GET"))
                 .and(path("/alive"))
@@ -4687,7 +4698,14 @@ mod tests {
             )
             .await;
 
-            assert!(result.is_ok());
+            result?;
+            #[cfg(target_os = "macos")]
+            assert!(matches!(
+                keys.get_secret(),
+                Err(keyring_core::Error::NoEntry)
+            ));
+            #[cfg(target_os = "macos")]
+            assert!(existing.touch_id_record()?.is_none());
 
             let config = anyhow::Context::context(Config::load(), "unwrap")?;
             assert_eq!(config.server, Some(mock_server.uri()));

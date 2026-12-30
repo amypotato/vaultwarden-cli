@@ -218,14 +218,21 @@ impl TestContext {
             })
             .collect::<serde_json::Map<_, _>>();
 
+        let vault = if self.config_path().exists() {
+            Some(serde_json::from_value::<Config>(self.read_config_json()?)?.vault_binding()?)
+        } else {
+            None
+        };
         self.write_raw_keys(&format!(
             r#"{{
+                "vault": {},
                 "user_keys": {{
                     "enc_key": "{}",
                     "mac_key": "{}"
                 }},
                 "org_keys": {}
             }}"#,
+            serde_json::to_string(&vault)?,
             BASE64.encode(user_keys.enc_key_bytes()),
             BASE64.encode(user_keys.mac_key_bytes()),
             serde_json::Value::Object(org_keys)

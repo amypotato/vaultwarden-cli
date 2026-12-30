@@ -753,6 +753,25 @@ impl Config {
         Ok(CryptoKeys::from_key_bytes(enc_key, mac_key))
     }
 
+    /// Identify the vault whose keys may be reused across token refreshes.
+    /// The domain is part of the original Touch ID enrollment format.
+    ///
+    /// # Errors
+    /// Returns an error if the identity cannot be serialized.
+    pub fn vault_binding(&self) -> Result<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+
+        let identity = (
+            "vaultwarden-cli/touch-id/v1",
+            &self.server,
+            &self.client_id,
+            &self.email,
+            self.kdf_iterations.unwrap_or_default(),
+            &self.encrypted_key,
+        );
+        Ok(Sha256::digest(serde_json::to_vec(&identity)?).into())
+    }
+
     fn serialized_keys(&self) -> Result<zeroize::Zeroizing<String>> {
         let user_keys = self.crypto_keys.as_ref().map(Self::keys_to_key_data);
         let org_keys: HashMap<String, KeyData> = self
@@ -762,6 +781,7 @@ impl Config {
             .collect();
 
         let saved = SavedKeys {
+            vault: Some(self.vault_binding()?),
             user_keys,
             org_keys,
         };
@@ -892,18 +912,7 @@ impl Config {
                     // silently treating the vault as locked.
                     let saved: SavedKeys = serde_json::from_str(&content)
                         .with_context(|| "Saved keys in system keyring are corrupt")?;
-                    if let Some(keys_data) = saved.user_keys {
-                        self.crypto_keys = Some(Self::key_data_to_keys(&keys_data)?);
-                    }
-                    for (id, keys_data) in saved.org_keys {
-                        self.org_crypto_keys.insert(
-                            OrgId::new(id).map_err(|e| {
-                                anyhow::anyhow!("Invalid org ID in saved keys: {e}")
-                            })?,
-                            Self::key_data_to_keys(&keys_data)?,
-                        );
-                    }
-                    return Ok(());
+                    return self.restore_keys(saved);
                 }
                 Err(KeyringError::NoEntry) => {
                     // Genuinely absent — fall back to the legacy file below.
@@ -938,18 +947,30 @@ impl Config {
             let content = fs::read_to_string(&path)?;
             let saved: SavedKeys = serde_json::from_str(&content)?;
 
-            if let Some(keys_data) = saved.user_keys {
-                self.crypto_keys = Some(Self::key_data_to_keys(&keys_data)?);
-            }
-
-            for (id, keys_data) in saved.org_keys {
-                self.org_crypto_keys.insert(
-                    OrgId::new(id)
-                        .map_err(|e| anyhow::anyhow!("Invalid org ID in saved keys: {e}"))?,
-                    Self::key_data_to_keys(&keys_data)?,
-                );
-            }
+            self.restore_keys(saved)?;
         }
+        Ok(())
+    }
+
+    fn restore_keys(&mut self, saved: SavedKeys) -> Result<()> {
+        anyhow::ensure!(
+            saved.vault == Some(self.vault_binding()?),
+            "Saved keys belong to a different or older session. Unlock again."
+        );
+        // Validate the entire record before installing any decrypted key.
+        let user = saved
+            .user_keys
+            .as_ref()
+            .map(Self::key_data_to_keys)
+            .transpose()?;
+        let mut orgs = HashMap::new();
+        for (id, data) in saved.org_keys {
+            let id =
+                OrgId::new(id).map_err(|e| anyhow::anyhow!("Invalid org ID in saved keys: {e}"))?;
+            orgs.insert(id, Self::key_data_to_keys(&data)?);
+        }
+        self.crypto_keys = user;
+        self.org_crypto_keys = orgs;
         Ok(())
     }
 
@@ -1018,10 +1039,8 @@ impl Config {
         let previous = self.touch_id_record()?;
         self.save_touch_id(record)?;
         if let Err(error) = self.save_keys_to_keyring() {
-            let rollback = match previous {
-                Some(old) => self.save_touch_id(&old),
-                None => self.delete_touch_id(),
-            };
+            let rollback =
+                previous.map_or_else(|| self.delete_touch_id(), |old| self.save_touch_id(&old));
             if let Err(rollback_error) = rollback {
                 return Err(error).context(format!(
                     "Could not restore the previous Touch ID enrollment ({rollback_error}). \
@@ -1264,6 +1283,7 @@ struct SavedTokens {
 
 #[derive(Serialize, Deserialize, Default)]
 struct SavedKeys {
+    vault: Option<[u8; 32]>,
     user_keys: Option<KeyData>,
     #[serde(default)]
     org_keys: HashMap<String, KeyData>,
@@ -1731,6 +1751,39 @@ mod tests {
 
     mod keyring_delete_tests {
         use super::*;
+
+        #[test]
+        fn saved_keys_reject_unbound_and_wrong_vault_records() -> Result<()> {
+            let _guard = crate::KEYRING_TEST_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _mock = MockKeyring::install()?;
+            let temp = tempfile::tempdir()?;
+            let mut config = Config {
+                server: Some("https://vault.example".into()),
+                client_id: Some("shared-client".into()),
+                encrypted_key: Some("key-1".into()),
+                crypto_keys: Some(CryptoKeys::from_key_bytes([1; 32], [2; 32])),
+                ..Config::default()
+            }
+            .with_config_dir(temp.path());
+            config.save_keys()?;
+            config.crypto_keys = None;
+            config.server = Some("https://other.example".into());
+            assert!(config.load_saved_keys().is_err());
+            assert!(!config.is_unlocked());
+            config.server = Some("https://vault.example".into());
+            config.encrypted_key = Some("key-2".into());
+            assert!(config.load_saved_keys().is_err());
+            assert!(!config.is_unlocked());
+            let entry = keyring_entry_for_keys("shared-client")?;
+            let mut old: SavedKeys = serde_json::from_str(&entry.get_password()?)?;
+            old.vault = None;
+            entry.set_password(&serde_json::to_string(&old)?)?;
+            assert!(config.load_saved_keys().is_err());
+            assert!(!config.is_unlocked());
+            Ok(())
+        }
 
         #[test]
         fn clear_removes_real_entries_before_forgetting_client_id() -> Result<()> {
@@ -2229,6 +2282,7 @@ mod tests {
             });
 
             let saved = SavedKeys {
+                vault: None,
                 user_keys,
                 org_keys: HashMap::new(),
             };
@@ -2281,6 +2335,7 @@ mod tests {
                 .collect();
 
             let saved = SavedKeys {
+                vault: None,
                 user_keys: None,
                 org_keys,
             };
