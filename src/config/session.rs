@@ -59,7 +59,7 @@ impl Session<LoggedOut> {
     /// Returns an error if the config is not logged in (no access token or
     /// server).
     pub fn require_logged_in(self) -> Result<Session<LoggedInLocked>> {
-        if self.config.access_token.is_some() && self.config.server.is_some() {
+        if self.config.is_logged_in() {
             Ok(Session {
                 config: self.config,
                 _state: std::marker::PhantomData,
@@ -76,16 +76,12 @@ impl Session<LoggedOut> {
     ///
     /// Returns an error if the vault is locked or the user is not logged in.
     pub fn require_unlocked(self) -> Result<Session<LoggedInUnlocked>> {
-        if self.config.crypto_keys.is_some() {
-            Ok(Session {
-                config: self.config,
-                _state: std::marker::PhantomData,
-            })
-        } else if self.config.access_token.is_none() || self.config.server.is_none() {
-            anyhow::bail!("Not logged in. Please run 'vaultwarden-cli login' first.");
-        } else {
-            anyhow::bail!("Vault is locked. Please run 'vaultwarden-cli unlock' first.");
-        }
+        let session = self.require_logged_in()?;
+        anyhow::ensure!(
+            session.is_unlocked(),
+            "Vault is locked. Please run 'vaultwarden-cli unlock' first."
+        );
+        Ok(session.into_unlocked())
     }
 }
 
@@ -248,8 +244,22 @@ mod tests {
     }
 
     #[test]
+    fn require_unlocked_rejects_keys_without_login() -> Result<()> {
+        let session = logged_out(Config {
+            crypto_keys: Some(CryptoKeys::from_key_bytes([1; 32], [2; 32])),
+            ..Default::default()
+        });
+        let err =
+            anyhow::Context::context(session.require_unlocked().err(), "accepted orphan keys")?;
+        assert!(err.to_string().contains("Not logged in"));
+        Ok(())
+    }
+
+    #[test]
     fn require_unlocked_accepts_present_keys() -> anyhow::Result<()> {
         let session = logged_out(Config {
+            server: Some("https://vault.example".into()),
+            access_token: Some("test".into()),
             crypto_keys: Some(CryptoKeys::from_key_bytes([1u8; 32], [2u8; 32])),
             ..Default::default()
         });
