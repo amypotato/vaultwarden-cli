@@ -386,3 +386,27 @@ async fn login_with_missing_tokens() -> Result<()> {
     assert_eq!(config.access_token, Some("access-123".to_string()));
     Ok(())
 }
+
+#[test]
+fn login_accepts_profile_key_and_rejects_conflicting_keys() -> Result<()> {
+    let key = Some("fixture".to_owned());
+    assert_eq!(login_key(None, key.clone())?, key);
+    assert_eq!(login_key(key.clone(), None)?, key);
+    assert_eq!(login_key(key.clone(), key.clone())?, key);
+    assert!(login_key(key, Some("different".to_owned())).is_err());
+    Ok(())
+}
+
+#[test]
+fn login_never_defaults_explicit_unsupported_or_invalid_kdf_settings() -> Result<()> {
+    let mut response: TokenResponse = serde_json::from_value(serde_json::json!({
+        "access_token": "fixture", "expires_in": 3600, "token_type": "Bearer"
+    }))?;
+    assert_eq!(login_iterations(&response)?, None);
+    response.kdf_iterations = Some(0);
+    assert!(login_iterations(&response).is_err());
+    response.kdf_iterations = Some(3);
+    response.kdf = Some(KdfType::Argon2id);
+    assert!(login_iterations(&response).is_err());
+    Ok(())
+}

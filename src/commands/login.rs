@@ -2,8 +2,27 @@ use super::{CommandOptions, login_org_summary, token_expiry_from_lifetime, unix_
 use crate::api::ApiClient;
 use crate::config::{self, LoggedInLocked, PendingLogin, Session};
 use crate::crypto::KdfIterations;
+use crate::models::{KdfType, TokenResponse};
 use anyhow::{Context, Result};
 use zeroize::Zeroizing;
+
+fn login_iterations(response: &TokenResponse) -> Result<Option<KdfIterations>> {
+    anyhow::ensure!(
+        matches!(response.kdf, None | Some(KdfType::Pbkdf2)),
+        "This vault requires an unsupported key derivation method"
+    );
+    response
+        .kdf_iterations
+        .map(|n| KdfIterations::new(n).context("Invalid key derivation iteration count"))
+        .transpose()
+}
+
+fn login_key(token: Option<String>, profile: Option<String>) -> Result<Option<String>> {
+    if let (Some(a), Some(b)) = (&token, &profile) {
+        anyhow::ensure!(a == b, "Vault key changed during login. Please try again.");
+    }
+    Ok(token.or(profile))
+}
 
 /// Authenticate with the Bitwarden server and persist the resulting session.
 ///
@@ -46,6 +65,8 @@ pub async fn login(
     println!("Authenticating...");
     let token_response = api.login(&client_id, &client_secret).await?;
 
+    let iterations = login_iterations(&token_response)?;
+
     // Calculate token expiry
     let expiry = token_expiry_from_lifetime(unix_now()?, token_response.expires_in)?;
 
@@ -61,16 +82,11 @@ pub async fn login(
     config.access_token = Some(token_response.access_token);
     config.refresh_token = token_response.refresh_token;
     config.token_expiry = Some(expiry);
-    config.encrypted_key = token_response.key;
-    config.kdf_iterations = token_response.kdf_iterations.and_then(KdfIterations::new);
-
-    // Email and organization keys are owned by the profile, so move them
-    // directly into the config.
     let profile = sync_response.profile;
+    config.encrypted_key = login_key(token_response.key, profile.key)?;
+    config.kdf_iterations = iterations;
     config.email = Some(profile.email);
-    config
-        .encrypted_private_key
-        .clone_from(&profile.private_key);
+    config.encrypted_private_key = profile.private_key;
 
     // Store organization keys
     config.org_keys.clear();
