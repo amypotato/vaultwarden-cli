@@ -1,7 +1,7 @@
 //! Authenticate without holding a session lock. Only the final, revalidated
 //! step can write credentials or report a successful unlock.
-use super::{CommandOptions, current_login, ensure_valid_token, unlock_success_message};
-use crate::config::{Config, KeyPersistenceOutcome, LoggedInUnlocked, Session, SessionLock};
+use super::{CommandOptions, ensure_valid_token, unlock_success_message};
+use crate::config::{Config, KeyPersistenceOutcome, LoggedInUnlocked, Session, SessionStore};
 use crate::crypto::{CryptoKeys, MasterKey};
 use anyhow::{Context, Result, ensure};
 #[cfg(target_os = "macos")]
@@ -40,11 +40,7 @@ pub fn disable_touch_id() -> Result<()> {
     anyhow::bail!("Touch ID requires macOS");
     #[cfg(target_os = "macos")]
     {
-        let guard = SessionLock::for_sync_call(&Config::token_refresh_lock_path()?)?;
-        let config = Config::load_auth_session()?.config;
-        anyhow::ensure!(config.client_id.is_some(), "Not logged in.");
-        guard.invalidate()?;
-        config.delete_touch_id()?;
+        SessionStore::for_sync_call(&Config::default())?.disable_touch_id()?;
         println!("Touch ID disabled.");
         Ok(())
     }
@@ -185,9 +181,9 @@ async fn commit_unlock(config: Config, source: KeySource) -> Result<Session<Logg
 
 // Do not block lock/logout while the user is at a prompt. Recheck the
 // account under the same file lock as login, logout and token refresh.
-async fn guard_unlock(config: &Config) -> Result<SessionLock> {
-    let guard = SessionLock::acquire(config).await?;
-    let current = current_login(config)?;
+async fn guard_unlock(config: &Config) -> Result<SessionStore> {
+    let guard = SessionStore::acquire(config).await?;
+    let current = guard.current_login(config)?;
     anyhow::ensure!(
         current.access_token == config.access_token,
         "Token changed during unlock. Please try again."

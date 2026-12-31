@@ -22,7 +22,9 @@ mod session_lock;
 pub use session_lock::SessionRevision;
 mod vault_binding;
 pub use session::{LoggedInLocked, LoggedInUnlocked, LoggedOut, Session, SessionState};
-pub(crate) use session_lock::SessionLock;
+use session_lock::SessionLock;
+mod session_store;
+pub(crate) use session_store::{LogoutOutcome, SessionStore};
 pub use vault_binding::VaultBinding;
 
 use crate::crypto::{CryptoKeys, KdfIterations};
@@ -446,10 +448,6 @@ impl Config {
             config: Self::read_config(Self::config_dir()?, KeyLoading::Skip)?,
             _state: std::marker::PhantomData,
         })
-    }
-
-    pub(crate) fn reload_auth(&self) -> Result<Self> {
-        Self::read_config(self.effective_config_dir()?, KeyLoading::Skip)
     }
 
     fn read_config(config_dir: PathBuf, keys: KeyLoading) -> Result<Self> {

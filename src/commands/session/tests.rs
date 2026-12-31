@@ -1,4 +1,5 @@
 use crate::commands::tests::ENV_LOCK;
+use crate::config;
 use crate::config::mock_keyring::MockKeyring;
 use crate::config::mock_keyring::{fail_next_keyring_call, mock_entry};
 use crate::{crypto::CryptoKeys, models::OrgId};

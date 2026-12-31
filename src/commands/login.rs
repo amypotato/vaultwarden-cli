@@ -1,6 +1,6 @@
 use super::{CommandOptions, login_org_summary, token_expiry_from_lifetime, unix_now};
 use crate::api::ApiClient;
-use crate::config::{self, Config, LoggedInLocked, Session, SessionLock};
+use crate::config::{self, Config, LoggedInLocked, Session, SessionStore};
 use crate::crypto::KdfIterations;
 use anyhow::{Context, Result};
 use zeroize::Zeroizing;
@@ -79,10 +79,10 @@ pub async fn login(
             config.org_keys.insert(org.id, key);
         }
     }
-    let guard = SessionLock::acquire(config).await?;
+    let store = SessionStore::acquire(config).await?;
     #[cfg(target_os = "macos")]
-    let previous = config.reload_auth()?;
-    config.session_revision = guard.invalidate()?;
+    let previous = store.load_auth()?;
+    config.session_revision = store.invalidate()?;
     // Cleanup depends on the persisted identity, even when its tokens are gone.
     #[cfg(target_os = "macos")]
     if previous.client_id.is_some() {

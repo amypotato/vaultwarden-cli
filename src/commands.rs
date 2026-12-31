@@ -57,7 +57,7 @@ fn token_expiry_from_lifetime(now: i64, expires_in: i64) -> Result<i64> {
 }
 
 use crate::api::{ApiClient, HttpPolicy};
-use crate::config::{Config, SessionLock};
+use crate::config::{Config, SessionStore};
 use crate::crypto::CryptoKeys;
 
 mod login;
@@ -220,19 +220,6 @@ fn ensure_plaintext_json_allowed(opts: &CommandOptions) -> Result<()> {
     )
 }
 
-// Call under SessionLock. Always read credentials from a fresh snapshot so a
-// deleted token cannot survive in the caller's in-memory copy.
-fn current_login(config: &Config) -> Result<Config> {
-    let current = config.reload_auth()?;
-    anyhow::ensure!(
-        current.is_logged_in()
-            && current.session_revision == config.session_revision
-            && current.vault_binding()? == config.vault_binding()?,
-        "Session changed. Please try again."
-    );
-    Ok(current)
-}
-
 async fn ensure_valid_token(config: &mut Config, http_policy: HttpPolicy) -> Result<String> {
     if !token_needs_refresh(config)? {
         return config
@@ -241,8 +228,8 @@ async fn ensure_valid_token(config: &mut Config, http_policy: HttpPolicy) -> Res
             .context("Not logged in. Please run 'vaultwarden-cli login' first.");
     }
 
-    let _lock = SessionLock::acquire(config).await?;
-    let mut current = current_login(config)?;
+    let store = SessionStore::acquire(config).await?;
+    let mut current = store.current_login(config)?;
     if token_needs_refresh(&current)? {
         let refresh_token = current
             .refresh_token
