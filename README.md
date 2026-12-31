@@ -47,6 +47,14 @@ cargo build --release
 
 The binary will be at `target/release/vaultwarden-cli`.
 
+If the Intel build reports a missing x86_64 Swift compatibility library, select full Xcode for that build.
+
+```bash
+rustup target add x86_64-apple-darwin
+DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
+  cargo build --release --target x86_64-apple-darwin
+```
+
 ### From the Arch User Repository (AUR)
 
 On Arch Linux you can install a prebuilt binary from the AUR, or build from source:
