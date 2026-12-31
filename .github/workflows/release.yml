@@ -201,7 +201,7 @@ jobs:
           fail_on_unmatched_files: true
 
       - name: Propose the published Nix binaries for review
-        uses: peter-evans/create-pull-request@e5b5aa8e18f676760a46ca8f5678522165749f77 # v8.1.5
+        uses: peter-evans/create-pull-request@v8
         with:
           base: ${{ github.event.repository.default_branch }}
           branch: nix/release-${{ inputs.release_tag }}
