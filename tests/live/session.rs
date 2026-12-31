@@ -56,28 +56,52 @@ async fn status_when_logged_in_unlocked() -> anyhow::Result<()> {
 
 // ── login ─────────────────────────────────────────────────────────────────
 
-#[tokio::test]
-async fn login_with_valid_credentials() -> anyhow::Result<()> {
-    let Some(env) = LiveTestEnv::maybe_create().await? else {
-        return Ok(());
-    };
-    // Start from a clean slate — no existing config.
-    env.clear_session();
+fn session_binary(env: &LiveTestEnv) -> assert_cmd::Command {
+    let mut cmd = env.binary();
+    #[cfg(target_os = "macos")]
+    cmd.env_remove("VAULTWARDEN_ALLOW_INSECURE_KEY_FILE");
+    cmd
+}
 
-    env.binary()
+fn login_locked(env: &LiveTestEnv) {
+    env.clear_session();
+    session_binary(env)
         .args([
-            "--allow-insecure-http",
             "login",
             "--server",
             &env.server_url,
             "--client-id",
             &env.client_id,
-            "--client-secret",
-            &env.client_secret,
         ])
+        .env("VAULTWARDEN_CLIENT_SECRET", &env.client_secret)
         .assert()
         .success()
         .stdout(predicate::str::contains("Login successful!"));
+    session_binary(env)
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Vault: Locked"));
+}
+
+#[tokio::test]
+async fn login_with_valid_credentials() -> anyhow::Result<()> {
+    let Some(env) = LiveTestEnv::maybe_create().await? else {
+        return Ok(());
+    };
+    login_locked(&env);
+    session_binary(&env)
+        .env("VAULTWARDEN_PASSWORD", TEST_PASSWORD)
+        .arg("unlock")
+        .assert()
+        .success();
+    session_binary(&env)
+        .args(["get", FIXTURE_LOGIN_NAME, "-p"])
+        .assert()
+        .success()
+        .stdout(crate::live_env::FIXTURE_LOGIN_PASSWORD);
+    session_binary(&env).arg("lock").assert().success();
+    session_binary(&env).arg("logout").assert().success();
     Ok(())
 }
 
@@ -136,22 +160,7 @@ async fn login_does_not_store_access_token_in_config_json() -> anyhow::Result<()
     let Some(env) = LiveTestEnv::maybe_create().await? else {
         return Ok(());
     };
-    env.clear_session();
-
-    // Run login.
-    env.binary()
-        .args([
-            "--allow-insecure-http",
-            "login",
-            "--server",
-            &env.server_url,
-            "--client-id",
-            &env.client_id,
-            "--client-secret",
-            &env.client_secret,
-        ])
-        .assert()
-        .success();
+    login_locked(&env);
 
     // config.json must not contain the access_token.
     let config_json = anyhow::Context::context(
@@ -352,12 +361,8 @@ async fn get_requires_vault_unlocked() -> anyhow::Result<()> {
 #[ignore = "requires a disposable live server and two Touch ID approvals"]
 async fn touch_id_round_trip() -> anyhow::Result<()> {
     let env = anyhow::Context::context(LiveTestEnv::maybe_create().await?, "live server required")?;
-    env.lock_vault();
-    let binary = || {
-        let mut cmd = env.binary();
-        cmd.env_remove("VAULTWARDEN_ALLOW_INSECURE_KEY_FILE");
-        cmd
-    };
+    login_locked(&env);
+    let binary = || session_binary(&env);
 
     binary()
         .args(["unlock", "--touch-id"])
