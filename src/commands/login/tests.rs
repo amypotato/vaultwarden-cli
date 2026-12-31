@@ -1,4 +1,5 @@
 use crate::commands::tests::ENV_LOCK;
+use crate::config::Config;
 use crate::config::mock_keyring::MockKeyring;
 use crate::{api::HttpPolicy, commands::PlaintextJsonPolicy};
 

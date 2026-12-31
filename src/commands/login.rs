@@ -1,6 +1,6 @@
 use super::{CommandOptions, login_org_summary, token_expiry_from_lifetime, unix_now};
 use crate::api::ApiClient;
-use crate::config::{self, Config, LoggedInLocked, Session, SessionStore};
+use crate::config::{self, LoggedInLocked, PendingLogin, Session};
 use crate::crypto::KdfIterations;
 use anyhow::{Context, Result};
 use zeroize::Zeroizing;
@@ -17,8 +17,8 @@ pub async fn login(
     client_secret: Option<String>,
     opts: &CommandOptions,
 ) -> Result<Session<LoggedInLocked>> {
-    let mut session = Config::load_auth_session()?;
-    let config = &mut session.config;
+    let mut pending = PendingLogin::begin()?;
+    let config = &mut pending.config;
 
     // Use provided values or existing config
     let server = server
@@ -57,7 +57,7 @@ pub async fn login(
     // succeeds, so a token success followed by sync failure cannot leave a
     // partially logged-in session on disk.
     config.server = Some(server);
-    config.client_id = Some(client_id.clone());
+    config.client_id = Some(client_id);
     config.access_token = Some(token_response.access_token);
     config.refresh_token = token_response.refresh_token;
     config.token_expiry = Some(expiry);
@@ -79,39 +79,13 @@ pub async fn login(
             config.org_keys.insert(org.id, key);
         }
     }
-    let store = SessionStore::acquire(config).await?;
-    #[cfg(target_os = "macos")]
-    let previous = store.load_auth()?;
-    config.session_revision = store.invalidate()?;
-    // Cleanup depends on the persisted identity, even when its tokens are gone.
-    #[cfg(target_os = "macos")]
-    if previous.client_id.is_some() {
-        previous.delete_saved_keys()?;
-        if previous.vault_binding()? != config.vault_binding()? {
-            previous.delete_touch_id()?;
-            previous.delete_login_credentials()?;
-        }
-    }
-    config.save()?;
-
-    // Best-effort secure storage: some environments (headless/minimal Linux) don't provide
-    // an activatable secret service over D-Bus.
-    let server = config.server.as_deref().context("Missing login server")?;
-    if let Err(err) = config::server_secret_entry(server, &client_id)
-        .and_then(|entry| Ok(entry.set_password(&client_secret)?))
-    {
-        eprintln!("Warning: Could not store client secret in system keyring: {err}");
-        eprintln!(
-            "You can keep using this session. If you need to login again later, pass --client-secret."
-        );
-    }
-
+    let session = pending.commit(&client_secret).await?;
     println!("Login successful!");
-    if let Some(summary) = login_org_summary(config.org_keys.len()) {
+    if let Some(summary) = login_org_summary(session.org_keys.len()) {
         println!("{summary}");
     }
     println!("Run 'vaultwarden-cli unlock' to unlock the vault.");
-    Ok(session.into_logged_in_locked())
+    Ok(session)
 }
 
 #[cfg(test)]

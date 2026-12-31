@@ -4,7 +4,7 @@ use super::{
     Config, KeyLoading, LoggedInLocked, LoggedOut, Session, SessionLock, SessionRevision,
     delete_client_secret,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use std::path::PathBuf;
 
 pub struct SessionStore {
@@ -72,6 +72,8 @@ impl SessionStore {
             config.clear_locked(&self.guard)?;
             LogoutOutcome::LoggedOut
         } else {
+            // Cancel even a first login that is still in flight.
+            config.session_revision = self.invalidate()?;
             LogoutOutcome::AlreadyLoggedOut
         };
         Ok((
@@ -91,3 +93,66 @@ impl SessionStore {
         config.delete_touch_id()
     }
 }
+
+/// No lock is held during the network requests. Keep the starting revision
+/// separate from the account information replaced by the login response.
+pub struct PendingLogin {
+    pub config: Config,
+    started_at: SessionRevision,
+}
+
+impl PendingLogin {
+    pub fn begin() -> Result<Self> {
+        let config = Config::load_auth_session()?.config;
+        Ok(Self {
+            started_at: config.session_revision,
+            config,
+        })
+    }
+
+    pub async fn commit(self, client_secret: &str) -> Result<Session<LoggedInLocked>> {
+        let mut config = self.config;
+        let store = SessionStore::acquire(&config).await?;
+        let previous = store.load_auth()?;
+        ensure!(
+            previous.session_revision == self.started_at,
+            "Session changed during login. Please try again."
+        );
+        config.session_revision = store.invalidate()?;
+        // Cleanup depends on the persisted identity, even when its tokens are gone.
+        #[cfg(target_os = "macos")]
+        if previous.client_id.is_some() {
+            previous.delete_saved_keys()?;
+            if previous.vault_binding()? != config.vault_binding()? {
+                previous.delete_touch_id()?;
+                previous.delete_login_credentials()?;
+            }
+        }
+        config.save()?;
+
+        // Best-effort secure storage: some environments (headless/minimal Linux) don't provide
+        // an activatable secret service over D-Bus.
+        let server = config.server.as_deref().context("Missing login server")?;
+        let client_id = config
+            .client_id
+            .as_deref()
+            .context("Missing login client ID")?;
+        if let Err(err) = super::server_secret_entry(server, client_id)
+            .and_then(|entry| Ok(entry.set_password(client_secret)?))
+        {
+            eprintln!("Warning: Could not store client secret in system keyring: {err}");
+            eprintln!(
+                "You can keep using this session. If you need to login again later, pass --client-secret."
+            );
+        }
+
+        Session {
+            config,
+            _state: std::marker::PhantomData,
+        }
+        .require_logged_in()
+    }
+}
+
+#[cfg(test)]
+mod tests;

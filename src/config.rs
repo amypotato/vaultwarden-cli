@@ -24,7 +24,7 @@ mod vault_binding;
 pub use session::{LoggedInLocked, LoggedInUnlocked, LoggedOut, Session, SessionState};
 use session_lock::SessionLock;
 mod session_store;
-pub(crate) use session_store::{LogoutOutcome, SessionStore};
+pub(crate) use session_store::{LogoutOutcome, PendingLogin, SessionStore};
 pub use vault_binding::VaultBinding;
 
 use crate::crypto::{CryptoKeys, KdfIterations};
