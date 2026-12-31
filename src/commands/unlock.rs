@@ -197,9 +197,8 @@ fn password_unlock(config: &Config, password: Option<Zeroizing<String>>) -> Resu
         .encrypted_key
         .as_ref()
         .context("Encrypted key not found. Please login again.")?;
-    // Get password - either from argument or prompt
-    let password = if let Some(p) = password {
-        p
+    let password = if let Some(value) = password {
+        value
     } else {
         print!("Master password: ");
         io::stdout().flush()?;
@@ -213,40 +212,32 @@ fn password_unlock(config: &Config, password: Option<Zeroizing<String>>) -> Resu
     let iterations = config.kdf_iterations.unwrap_or_default();
     let master_key = MasterKey::derive(&password, email, iterations);
 
-    // Decrypt the symmetric key
     master_key
         .decrypt_symmetric_key(encrypted_key)
         .context("Failed to decrypt vault key. Check your master password.")
 }
 
-fn install_vault_keys(config: &mut Config, crypto_keys: CryptoKeys) {
+fn install_vault_keys(config: &mut Config, keys: CryptoKeys) {
     config.org_crypto_keys.clear();
-    // Decrypt organization keys if present
-    if let Some(encrypted_private_key) = &config.encrypted_private_key {
+    if let Some(encrypted) = &config.encrypted_private_key {
         println!("Decrypting organization keys...");
-
-        // Decrypt RSA private key
-        match crypto_keys.decrypt_private_key(encrypted_private_key) {
-            Ok(private_key) => {
-                // Decrypt each organization's key
-                for (org_id, encrypted_org_key) in &config.org_keys {
-                    match CryptoKeys::decrypt_org_key(encrypted_org_key, &private_key) {
-                        Ok(org_keys) => {
-                            config.org_crypto_keys.insert(org_id.clone(), org_keys);
-                        }
-                        Err(e) => {
-                            eprintln!("Warning: Failed to decrypt org {org_id} key: {e}");
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                eprintln!("Warning: Failed to decrypt private key: {e}");
-            }
+        match keys.decrypt_private_key(encrypted) {
+            Ok(private_key) => install_org_keys(config, &private_key),
+            Err(err) => eprintln!("Warning: Failed to decrypt private key: {err}"),
         }
     }
+    config.crypto_keys = Some(keys);
+}
 
-    config.crypto_keys = Some(crypto_keys);
+fn install_org_keys(config: &mut Config, private_key: &rsa::PrivateKey) {
+    for (id, encrypted) in &config.org_keys {
+        match CryptoKeys::decrypt_org_key(encrypted, private_key) {
+            Ok(keys) => {
+                config.org_crypto_keys.insert(id.clone(), keys);
+            }
+            Err(err) => eprintln!("Warning: Failed to decrypt org {id} key: {err}"),
+        }
+    }
 }
 
 fn unlock_success_message(org_count: usize) -> String {
