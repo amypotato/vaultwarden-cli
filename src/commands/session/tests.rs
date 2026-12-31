@@ -243,3 +243,24 @@ async fn test_logout_reports_client_secret_delete_failure() -> anyhow::Result<()
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn async_cleanup_waits_for_a_pending_writer() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let _dir = set_temp_config_dir(&temp);
+    let config = Config {
+        server: Some("https://vault.example".into()),
+        access_token: Some("fixture".into()),
+        ..Config::default()
+    };
+    config.save()?;
+    let writer = SessionStore::acquire(&config).await?;
+    let (result, ()) = tokio::join!(biased; lock_async(), async {
+        assert!(lock().is_err());
+        drop(writer);
+    });
+    let locked = result?;
+    assert!(locked.is_logged_in());
+    assert!(!logout_async().await?.is_logged_in());
+    Ok(())
+}

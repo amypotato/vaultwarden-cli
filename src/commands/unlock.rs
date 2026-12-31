@@ -36,14 +36,28 @@ pub enum UnlockMethod {
 /// # Errors
 /// Returns an error if the platform is unsupported or Keychain deletion fails.
 pub fn disable_touch_id() -> Result<()> {
+    #[cfg(target_os = "macos")]
+    return finish_disable(&SessionStore::for_sync_call(&Config::default())?);
     #[cfg(not(target_os = "macos"))]
     anyhow::bail!("Touch ID requires macOS");
+}
+
+/// Wait asynchronously for session writes before removing the enrollment.
+///
+/// # Errors
+/// Returns an error if the platform is unsupported or removal fails.
+pub async fn disable_touch_id_async() -> Result<()> {
     #[cfg(target_os = "macos")]
-    {
-        SessionStore::for_sync_call(&Config::default())?.disable_touch_id()?;
-        println!("Touch ID disabled.");
-        Ok(())
-    }
+    return finish_disable(&SessionStore::acquire(&Config::default()).await?);
+    #[cfg(not(target_os = "macos"))]
+    std::future::ready(disable_touch_id()).await
+}
+
+#[cfg(target_os = "macos")]
+fn finish_disable(store: &SessionStore) -> Result<()> {
+    store.disable_touch_id()?;
+    println!("Touch ID disabled.");
+    Ok(())
 }
 
 /// Validate the token before requesting a password or Touch ID.

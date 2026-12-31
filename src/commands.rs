@@ -67,8 +67,10 @@ use crate::models::{
     Cipher, CipherData, CipherOutput, CipherType, CollectionId, FieldOutput, FolderId, OrgId,
 };
 pub use login::login;
-pub use session::{lock, logout, status};
-pub use unlock::{UnlockMethod, disable_touch_id, unlock, unlock_with_method};
+pub use session::{lock, lock_async, logout, logout_async, status};
+pub use unlock::{
+    UnlockMethod, disable_touch_id, disable_touch_id_async, unlock, unlock_with_method,
+};
 
 /// Policy for plaintext JSON output when stdout is not a terminal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

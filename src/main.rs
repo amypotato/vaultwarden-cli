@@ -598,7 +598,7 @@ impl TryFrom<UnlockCommand> for UnlockAction {
 
 async fn dispatch_unlock(command: UnlockCommand, opts: &commands::CommandOptions) -> Result<()> {
     match UnlockAction::try_from(command)? {
-        UnlockAction::DisableTouchId => commands::disable_touch_id(),
+        UnlockAction::DisableTouchId => commands::disable_touch_id_async().await,
         UnlockAction::Unlock(method) => {
             commands::unlock_with_method(method, opts).await.map(|_| ())
         }
@@ -619,12 +619,12 @@ async fn run_cli(cli: Cli, raw_args: &[&str]) -> Result<commands::CommandOutcome
         Commands::Unlock(command) => dispatch_unlock(command, &opts)
             .await
             .map(|()| commands::CommandOutcome::Success),
-        Commands::Lock(LockCommand {}) => {
-            commands::lock().map(|_| commands::CommandOutcome::Success)
-        }
-        Commands::Logout(LogoutCommand {}) => {
-            commands::logout().map(|_| commands::CommandOutcome::Success)
-        }
+        Commands::Lock(LockCommand {}) => commands::lock_async()
+            .await
+            .map(|_| commands::CommandOutcome::Success),
+        Commands::Logout(LogoutCommand {}) => commands::logout_async()
+            .await
+            .map(|_| commands::CommandOutcome::Success),
         Commands::List(command) => dispatch_list(command, &opts).await,
         Commands::Get(command) => dispatch_get(command, &opts).await,
         Commands::GetUri(command) => dispatch_get_uri(command, &opts).await,
