@@ -137,6 +137,10 @@ vaultwarden-cli unlock
 Note: `unlock` validates (and refreshes if needed) your API token before prompting.
 If the token is expired and cannot be refreshed, you will need to run `vaultwarden-cli login` again.
 
+Each successful `login` starts locked, even if the same account was previously unlocked. If a command reports that the session changed, check `vaultwarden-cli status` before retrying. A later `lock`, `logout` or login can cancel an earlier authentication attempt.
+
+If token refresh reports different key derivation settings, or refresh or sync reports a different encrypted vault key, the CLI clears the local session and requires a fresh login. You will need to enroll Touch ID again after a vault key change.
+
 ### Touch ID on macOS
 
 This optional unlock method requires macOS 14 or later, a Secure Enclave, a working login Keychain and at least one fingerprint enrolled in System Settings. Log in normally first. Touch ID works locally and does not replace server authentication.
@@ -161,9 +165,9 @@ vaultwarden-cli unlock --password-prompt
 vaultwarden-cli unlock --disable-touch-id
 ```
 
-A password supplied with `--password` or `VAULTWARDEN_PASSWORD` takes precedence for plain `unlock` and can be used for enrollment. The explicit `--touch-id` and `--password-prompt` modes ignore stored environment passwords. Without a supplied password, a noninteractive `unlock` refuses to open a Touch ID prompt automatically. Cancellation or failure stops the command. Use `--password-prompt` to recover and `--enable-touch-id` to enroll again after changing fingerprints or rotating the vault key.
+A password supplied with `--password` or `VAULTWARDEN_PASSWORD` takes precedence for plain `unlock` and can be used for enrollment. The explicit `--touch-id` and `--password-prompt` modes ignore stored environment passwords. Without a supplied password, a noninteractive `unlock` refuses to open a Touch ID prompt automatically. Cancellation or failure stops the command. After changing fingerprints, use `--password-prompt` to recover or `--enable-touch-id` to replace your enrollment.
 
-Touch ID protects the **unlock** step. Once unlocked, subsequent commands use the normal saved session until you run `lock` or `logout`. There is no automatic timeout. Run `lock` before leaving your Mac unattended. Logout removes both the active keys and the enrollment.
+Touch ID protects the **unlock** step. Once unlocked, subsequent commands use the normal saved session until you run `lock` or `logout`. There is no automatic timeout. Run `lock` before leaving your Mac unattended. A new login to the same vault preserves the enrollment. Logout removes both the active keys and the enrollment.
 
 The login Keychain stores the encrypted enrollment separately from the active session. Apple's CryptoKit uses HPKE with P-256, SHA-256 and AES-GCM to encrypt the user vault key for a device-bound Secure Enclave key. The private key operation requires the current fingerprint set. The enrollment is bound to the server, account and encrypted vault key. Neither enrollment nor biometric unlock writes a plaintext key file, even when the legacy file fallback is enabled. The master password is never saved.
 
@@ -357,6 +361,7 @@ If you run in a headless/minimal environment without Secret Service, `vaultwarde
 - Client secrets and unlocked vault keys are stored in the system keyring when available.
 - If the keyring is unavailable, unlocked vault keys are not persisted by default; unlock state is memory-only for that process.
 - The legacy plaintext `keys.json` fallback is disabled by default. Set `VAULTWARDEN_ALLOW_INSECURE_KEY_FILE=true` only when you intentionally accept owner-only but unencrypted key storage for an isolated compatibility/test environment.
+- Token storage can fall back to `tokens.json` when the keyring is unavailable. If a record exceeds the keyring size limit, the command fails without writing the oversized record to a file.
 - Decryption keys can be cleared at any time with `lock`
 - All cryptographic operations use well-audited Rust crates
 
@@ -371,7 +376,7 @@ Requirements:
 cargo build --release
 ```
 
-The opt-in hardware test uses the live test server and a disposable macOS Keychain. It needs two Touch ID approvals. Set `VAULTWARDEN_LIVE_TEST_URL` and `VAULTWARDEN_LIVE_ADMIN_TOKEN` for a disposable server before running it.
+The opt-in hardware test starts with a CLI login against the live test server and uses a disposable macOS Keychain. It needs two Touch ID approvals, one to enroll and one to unlock after locking the vault. Set `VAULTWARDEN_LIVE_TEST_URL` and `VAULTWARDEN_LIVE_ADMIN_TOKEN` for a disposable server before running it.
 
 ```bash
 cargo test --test live_tests -- --ignored session::touch_id_round_trip

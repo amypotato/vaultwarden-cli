@@ -56,6 +56,16 @@ Only `src/commands.rs` crosses the threshold. Review result:
   both the injected value list and the collision map, plus one item-name clone
   for provenance labels after the owned output is consumed.
 
+## Session refactor follow-up
+
+The counts above describe the original audit. Login now moves the client ID
+into the configuration in `src/commands/login.rs`. The pending login borrows
+it in `src/config/session_store.rs` when saving the client secret. Token
+validation in `src/commands/token.rs` returns a borrowed access token, so
+unlock no longer copies it. The API context in `src/commands.rs` takes its
+own copy when it needs an owned token. Organization key installation in
+`src/commands/unlock.rs` retains the organization ID clone described above.
+
 ## Verification
 
 - `cargo fmt --all` — no drift.
