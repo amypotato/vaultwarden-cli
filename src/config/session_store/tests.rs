@@ -1,5 +1,6 @@
 use super::*;
 use crate::config::mock_keyring::MockKeyring;
+use crate::crypto::CryptoKeys;
 
 fn pending_login(client: &str) -> Result<PendingLogin> {
     let mut pending = PendingLogin::begin()?;
@@ -39,7 +40,7 @@ fn delayed_login_cannot_replace_a_newer_login() -> Result<()> {
 
 #[test]
 fn login_clears_orphan_keys_and_rejects_restored_records() -> Result<()> {
-    use crate::{config::mock_keyring::mock_entry, crypto::CryptoKeys};
+    use crate::config::mock_keyring::mock_entry;
     let _mock = MockKeyring::install()?;
     let temp = tempfile::tempdir()?;
     let _dir = Config::scoped_config_dir_override_for_thread(temp.path());
@@ -86,7 +87,6 @@ fn switching_accounts_removes_both_active_key_entries() -> Result<()> {
 
 #[test]
 fn stale_library_handles_cannot_lock_or_clear_a_replacement_session() -> Result<()> {
-    use crate::crypto::CryptoKeys;
     let _mock = MockKeyring::install()?;
     let temp = tempfile::tempdir()?;
     let _dir = Config::scoped_config_dir_override_for_thread(temp.path());
@@ -124,5 +124,71 @@ fn vault_change_fails_closed_even_when_keyring_cleanup_fails() -> Result<()> {
         .context("unexpected success")?;
     assert!(err.to_string().contains("cleanup failed"));
     assert!(!Config::load()?.is_logged_in());
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn disabling_touch_id_invalidates_pending_enrollment_and_unlock() -> Result<()> {
+    let _mock = crate::config::mock_keyring::MockKeyring::install()?;
+    let temp = tempfile::tempdir()?;
+    let _dir = Config::scoped_config_dir_override_for_thread(temp.path());
+    let config = Config {
+        server: Some("https://vault.example".into()),
+        client_id: Some("disable-test".into()),
+        access_token: Some("test-token".into()),
+        ..Config::default()
+    };
+    config.save()?;
+    for source in [
+        KeySource::Enrollment(b"new".to_vec()),
+        KeySource::TouchId(b"old".to_vec()),
+    ] {
+        config.save_touch_id(b"old")?;
+        let mut pending = Config::load_auth_session()?.config;
+        pending.crypto_keys = Some(CryptoKeys::from_key_bytes([1; 32], [2; 32]));
+        SessionStore::for_sync_call(&pending)?.disable_touch_id()?;
+        assert!(
+            tokio_test::block_on(
+                PendingUnlock {
+                    config: pending,
+                    source
+                }
+                .commit()
+            )
+            .is_err()
+        );
+        assert!(config.touch_id_record()?.is_none());
+        assert!(!Config::load()?.is_unlocked());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn lock_invalidates_pending_unlock_even_when_already_locked() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let _dir = Config::scoped_config_dir_override_for_thread(temp.path());
+    Config {
+        server: Some("https://vault.example".into()),
+        access_token: Some("test-token".into()),
+        ..Config::default()
+    }
+    .save()?;
+
+    let mut pending = Config::load_auth_session()?.config;
+    pending.crypto_keys = Some(CryptoKeys::from_key_bytes([1; 32], [2; 32]));
+    SessionStore::for_sync_call(&pending)?.lock()?;
+    assert!(
+        (PendingUnlock {
+            config: pending,
+            source: KeySource::Password
+        })
+        .commit()
+        .await
+        .is_err()
+    );
+    let fresh = Config::load_auth_session()?.config;
+    SessionStore::acquire(&fresh).await?.current_login(&fresh)?;
+    assert!(!Config::load()?.is_unlocked());
     Ok(())
 }

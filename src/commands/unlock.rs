@@ -1,9 +1,13 @@
 //! Authenticate without holding a session lock. Only the final, revalidated
 //! step can write credentials or report a successful unlock.
 use super::{CommandOptions, ensure_valid_token, unlock_success_message};
-use crate::config::{Config, KeyPersistenceOutcome, LoggedInUnlocked, Session, SessionStore};
+#[cfg(target_os = "macos")]
+use crate::config::SessionStore;
+use crate::config::{Config, KeySource, LoggedInUnlocked, PendingUnlock, Session};
 use crate::crypto::{CryptoKeys, MasterKey};
-use anyhow::{Context, Result, ensure};
+#[cfg(target_os = "macos")]
+use anyhow::ensure;
+use anyhow::{Context, Result};
 #[cfg(target_os = "macos")]
 use std::io::IsTerminal;
 use std::io::{self, Write};
@@ -74,21 +78,19 @@ pub async fn unlock_with_method(
 
     ensure_valid_token(&mut config, opts.allow_insecure_http).await?;
 
-    let (config, source) = tokio::task::spawn_blocking(move || authenticate(config, method))
+    let enrolling = matches!(method, UnlockMethod::EnableTouchId(_));
+    let pending = tokio::task::spawn_blocking(move || authenticate(config, method))
         .await
         .context("Vault authentication task failed")??;
-    commit_unlock(config, source).await
+    let unlocked = pending.commit().await?;
+    if enrolling {
+        println!("Touch ID enabled.");
+    }
+    println!("{}", unlock_success_message(unlocked.org_crypto_keys.len()));
+    Ok(unlocked)
 }
 
-enum KeySource {
-    Password,
-    #[cfg(target_os = "macos")]
-    Enrollment(Vec<u8>),
-    #[cfg(target_os = "macos")]
-    TouchId(Vec<u8>),
-}
-
-fn authenticate(mut config: Config, method: UnlockMethod) -> Result<(Config, KeySource)> {
+fn authenticate(mut config: Config, method: UnlockMethod) -> Result<PendingUnlock> {
     let (keys, source) = match method {
         UnlockMethod::PasswordPrompt => (password_unlock(&config, None)?, KeySource::Password),
         #[cfg(not(target_os = "macos"))]
@@ -127,7 +129,7 @@ fn authenticate(mut config: Config, method: UnlockMethod) -> Result<(Config, Key
         }
     };
     install_vault_keys(&mut config, keys);
-    Ok((config, source))
+    Ok(PendingUnlock { config, source })
 }
 
 #[cfg(target_os = "macos")]
@@ -157,52 +159,6 @@ fn open_enrollment(
         "Touch ID needs an interactive terminal. Use --touch-id to explicitly request a prompt."
     );
     Ok(Some((open(&record)?, KeySource::TouchId(record))))
-}
-
-async fn commit_unlock(config: Config, source: KeySource) -> Result<Session<LoggedInUnlocked>> {
-    let guard = guard_unlock(&config).await?;
-    #[cfg(target_os = "macos")]
-    let mut config = config;
-    match source {
-        KeySource::Password => ensure!(
-            config.save_keys()? != KeyPersistenceOutcome::NotPersisted,
-            "Vault keys were not persisted. Unlock cannot create a reusable unlocked session \
-             because the system keyring is unavailable and VAULTWARDEN_ALLOW_INSECURE_KEY_FILE \
-             is not set."
-        ),
-        #[cfg(target_os = "macos")]
-        KeySource::Enrollment(record) => {
-            config.session_revision = guard.invalidate()?;
-            config.save_enrollment_and_keys(&record)?;
-            println!("Touch ID enabled.");
-        }
-        #[cfg(target_os = "macos")]
-        KeySource::TouchId(record) => {
-            ensure!(
-                config.touch_id_record()?.as_ref() == Some(&record),
-                "Touch ID enrollment changed during unlock"
-            );
-            config.save_keys_to_keyring()?;
-        }
-    }
-    drop(guard);
-    println!("{}", unlock_success_message(config.org_crypto_keys.len()));
-    Ok(Session {
-        config,
-        _state: std::marker::PhantomData,
-    })
-}
-
-// Do not block lock/logout while the user is at a prompt. Recheck the
-// account under the same file lock as login, logout and token refresh.
-async fn guard_unlock(config: &Config) -> Result<SessionStore> {
-    let guard = SessionStore::acquire(config).await?;
-    let current = guard.current_login(config)?;
-    anyhow::ensure!(
-        current.access_token == config.access_token,
-        "Token changed during unlock. Please try again."
-    );
-    Ok(guard)
 }
 
 fn password_unlock(config: &Config, password: Option<Zeroizing<String>>) -> Result<CryptoKeys> {
@@ -266,12 +222,10 @@ fn install_vault_keys(config: &mut Config, crypto_keys: CryptoKeys) {
     config.crypto_keys = Some(crypto_keys);
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod authentication_tests {
     use super::*;
-    use crate::commands::lock;
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn automatic_unlock_only_falls_back_when_unenrolled() -> Result<()> {
         let open = |_: &[u8]| Ok(CryptoKeys::from_key_bytes([1; 32], [2; 32]));
@@ -290,55 +244,6 @@ mod authentication_tests {
             denied.err().context("unexpected fallback")?.to_string(),
             "cancelled"
         );
-        Ok(())
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn disabling_touch_id_invalidates_pending_enrollment_and_unlock() -> Result<()> {
-        let _mock = crate::config::mock_keyring::MockKeyring::install()?;
-        let temp = tempfile::tempdir()?;
-        let _dir = Config::scoped_config_dir_override_for_thread(temp.path());
-        let config = Config {
-            server: Some("https://vault.example".into()),
-            client_id: Some("disable-test".into()),
-            access_token: Some("test-token".into()),
-            ..Config::default()
-        };
-        config.save()?;
-        for source in [
-            KeySource::Enrollment(b"new".to_vec()),
-            KeySource::TouchId(b"old".to_vec()),
-        ] {
-            config.save_touch_id(b"old")?;
-            let mut pending = Config::load_auth_session()?.config;
-            pending.crypto_keys = Some(CryptoKeys::from_key_bytes([1; 32], [2; 32]));
-            disable_touch_id()?;
-            assert!(tokio_test::block_on(commit_unlock(pending, source)).is_err());
-            assert!(config.touch_id_record()?.is_none());
-            assert!(!Config::load()?.is_unlocked());
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn lock_invalidates_pending_unlock_even_when_already_locked() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let _dir = Config::scoped_config_dir_override_for_thread(temp.path());
-        Config {
-            server: Some("https://vault.example".into()),
-            access_token: Some("test-token".into()),
-            ..Config::default()
-        }
-        .save()?;
-
-        let mut pending = Config::load_auth_session()?.config;
-        pending.crypto_keys = Some(CryptoKeys::from_key_bytes([1; 32], [2; 32]));
-        lock()?;
-        assert!(commit_unlock(pending, KeySource::Password).await.is_err());
-        let fresh = Config::load_auth_session()?.config;
-        drop(guard_unlock(&fresh).await?);
-        assert!(!Config::load()?.is_unlocked());
         Ok(())
     }
 }

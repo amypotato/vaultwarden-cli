@@ -1,8 +1,8 @@
 //! Acquire the session lock before reading state for a change. The directory
 //! is pinned so async tasks cannot accidentally use another thread's override.
 use super::{
-    Config, KeyLoading, LoggedInLocked, LoggedOut, Session, SessionLock, SessionRevision,
-    delete_client_secret,
+    Config, KeyLoading, KeyPersistenceOutcome, LoggedInLocked, LoggedInUnlocked, LoggedOut,
+    Session, SessionLock, SessionRevision, delete_client_secret,
 };
 use anyhow::{Context, Result, ensure};
 use std::path::PathBuf;
@@ -32,11 +32,11 @@ impl SessionStore {
         })
     }
 
-    pub fn load_auth(&self) -> Result<Config> {
+    fn load_auth(&self) -> Result<Config> {
         Config::read_config(self.dir.clone(), KeyLoading::Skip)
     }
 
-    pub fn invalidate(&self) -> Result<SessionRevision> {
+    fn invalidate(&self) -> Result<SessionRevision> {
         self.guard.invalidate()
     }
 
@@ -188,6 +188,59 @@ impl PendingLogin {
             _state: std::marker::PhantomData,
         }
         .require_logged_in()
+    }
+}
+
+pub enum KeySource {
+    Password,
+    #[cfg(target_os = "macos")]
+    Enrollment(Vec<u8>),
+    #[cfg(target_os = "macos")]
+    TouchId(Vec<u8>),
+}
+
+/// Keys prepared outside the session lock, before the final account check.
+pub struct PendingUnlock {
+    pub config: Config,
+    pub source: KeySource,
+}
+
+impl PendingUnlock {
+    pub async fn commit(mut self) -> Result<Session<LoggedInUnlocked>> {
+        let config = &mut self.config;
+        let guard = SessionStore::acquire(config).await?;
+        let current = guard.current_login(config)?;
+        ensure!(
+            current.access_token == config.access_token,
+            "Token changed during unlock. Please try again."
+        );
+        ensure!(config.is_unlocked(), "Missing decrypted vault keys");
+        match self.source {
+            KeySource::Password => ensure!(
+                config.save_keys()? != KeyPersistenceOutcome::NotPersisted,
+                "Vault keys were not persisted. Unlock cannot create a reusable unlocked session \
+             because the system keyring is unavailable and VAULTWARDEN_ALLOW_INSECURE_KEY_FILE \
+             is not set."
+            ),
+            #[cfg(target_os = "macos")]
+            KeySource::Enrollment(record) => {
+                config.session_revision = guard.invalidate()?;
+                config.save_enrollment_and_keys(&record)?;
+            }
+            #[cfg(target_os = "macos")]
+            KeySource::TouchId(record) => {
+                ensure!(
+                    config.touch_id_record()?.as_ref() == Some(&record),
+                    "Touch ID enrollment changed during unlock"
+                );
+                config.save_keys_to_keyring()?;
+            }
+        }
+
+        Ok(Session {
+            config: self.config,
+            _state: std::marker::PhantomData,
+        })
     }
 }
 
