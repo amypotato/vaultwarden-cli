@@ -316,3 +316,51 @@ async fn test_unlock_decrypts_org_keys() -> anyhow::Result<()> {
     assert_eq!(*org_keys.mac_key_bytes(), org_symmetric_key[32..64]);
     Ok(())
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn automatic_unlock_only_falls_back_when_unenrolled() -> Result<()> {
+    for prompt in [Prompt::Interactive, Prompt::Redirected] {
+        assert!(matches!(
+            resolve_enrollment(None, prompt)?,
+            ResolvedUnlock::Password(None)
+        ));
+    }
+    assert!(resolve_enrollment(None, Prompt::Explicit).is_err());
+    let record = || Some(b"enrolled".to_vec());
+    assert!(resolve_enrollment(record(), Prompt::Redirected).is_err());
+    for prompt in [Prompt::Explicit, Prompt::Interactive] {
+        let method = resolve_enrollment(record(), prompt)?;
+        assert!(matches!(&method, ResolvedUnlock::TouchId(bytes) if bytes == b"enrolled"));
+        // A bad enrollment must return an error without trying the password path.
+        let error = method
+            .authenticate(&Config::default())
+            .err()
+            .context("unexpected fallback")?;
+        assert!(error.to_string().contains("Missing encrypted vault key"));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn explicit_password_modes_do_not_read_enrollment() -> Result<()> {
+    use crate::config::mock_keyring::fail_next_keyring_call;
+    let _mock = MockKeyring::install()?;
+    let config = Config {
+        client_id: Some("skip-lookup".into()),
+        ..Config::default()
+    };
+    let entry = keyring_core::Entry::new("vaultwarden-cli.touch-id", "skip-lookup")?;
+    fail_next_keyring_call(&entry)?;
+    assert!(matches!(
+        UnlockMethod::PasswordPrompt.resolve(&config)?,
+        ResolvedUnlock::Password(None)
+    ));
+    assert!(matches!(
+        UnlockMethod::Auto(Some(Zeroizing::new("fixture".into()))).resolve(&config)?,
+        ResolvedUnlock::Password(Some(_))
+    ));
+    assert!(UnlockMethod::Auto(None).resolve(&config).is_err());
+    Ok(())
+}

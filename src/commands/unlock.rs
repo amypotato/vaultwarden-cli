@@ -90,44 +90,75 @@ pub async fn unlock_with_method(
     Ok(unlocked)
 }
 
+enum ResolvedUnlock {
+    Password(Option<Zeroizing<String>>),
+    #[cfg(target_os = "macos")]
+    Enroll(Option<Zeroizing<String>>),
+    #[cfg(target_os = "macos")]
+    TouchId(Vec<u8>),
+}
+
+impl UnlockMethod {
+    #[cfg(target_os = "macos")]
+    fn resolve(self, config: &Config) -> Result<ResolvedUnlock> {
+        match self {
+            Self::PasswordPrompt => Ok(ResolvedUnlock::Password(None)),
+            Self::Auto(Some(value)) => Ok(ResolvedUnlock::Password(Some(value))),
+            Self::EnableTouchId(value) => Ok(ResolvedUnlock::Enroll(value)),
+            Self::TouchId => resolve_enrollment(config.touch_id_record()?, Prompt::Explicit),
+            Self::Auto(None) => {
+                let prompt = if io::stdin().is_terminal() {
+                    Prompt::Interactive
+                } else {
+                    Prompt::Redirected
+                };
+                resolve_enrollment(config.touch_id_record()?, prompt)
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn resolve(self, _: &Config) -> Result<ResolvedUnlock> {
+        match self {
+            Self::PasswordPrompt => Ok(ResolvedUnlock::Password(None)),
+            Self::Auto(value) => Ok(ResolvedUnlock::Password(value)),
+            Self::EnableTouchId(_) | Self::TouchId => anyhow::bail!("Touch ID requires macOS"),
+        }
+    }
+}
+
+struct AuthenticatedVault {
+    keys: CryptoKeys,
+    source: KeySource,
+}
+
+impl ResolvedUnlock {
+    fn authenticate(self, config: &Config) -> Result<AuthenticatedVault> {
+        match self {
+            Self::Password(value) => Ok(AuthenticatedVault {
+                keys: password_unlock(config, value)?,
+                source: KeySource::Password,
+            }),
+            #[cfg(target_os = "macos")]
+            Self::Enroll(value) => {
+                let keys = password_unlock(config, value)?;
+                let record = crate::touch_id::enroll(config, &keys)?;
+                Ok(AuthenticatedVault {
+                    keys,
+                    source: KeySource::Enrollment(record),
+                })
+            }
+            #[cfg(target_os = "macos")]
+            Self::TouchId(record) => Ok(AuthenticatedVault {
+                keys: crate::touch_id::unlock(config, &record)?,
+                source: KeySource::TouchId(record),
+            }),
+        }
+    }
+}
+
 fn authenticate(mut config: Config, method: UnlockMethod) -> Result<PendingUnlock> {
-    let (keys, source) = match method {
-        UnlockMethod::PasswordPrompt => (password_unlock(&config, None)?, KeySource::Password),
-        #[cfg(not(target_os = "macos"))]
-        UnlockMethod::Auto(password) => (password_unlock(&config, password)?, KeySource::Password),
-        #[cfg(target_os = "macos")]
-        UnlockMethod::Auto(Some(password)) => (
-            password_unlock(&config, Some(password))?,
-            KeySource::Password,
-        ),
-        #[cfg(not(target_os = "macos"))]
-        UnlockMethod::EnableTouchId(_) | UnlockMethod::TouchId => {
-            anyhow::bail!("Touch ID requires macOS")
-        }
-        #[cfg(target_os = "macos")]
-        UnlockMethod::EnableTouchId(password) => {
-            let keys = password_unlock(&config, password)?;
-            let record = crate::touch_id::enroll(&config, &keys)?;
-            (keys, KeySource::Enrollment(record))
-        }
-        #[cfg(target_os = "macos")]
-        UnlockMethod::Auto(None) | UnlockMethod::TouchId => {
-            let prompt = if matches!(method, UnlockMethod::TouchId) {
-                Prompt::Explicit
-            } else if io::stdin().is_terminal() {
-                Prompt::Interactive
-            } else {
-                Prompt::Redirected
-            };
-            open_enrollment(config.touch_id_record()?, prompt, |record| {
-                crate::touch_id::unlock(&config, record)
-            })?
-            .map_or_else(
-                || password_unlock(&config, None).map(|keys| (keys, KeySource::Password)),
-                Ok,
-            )?
-        }
-    };
+    let AuthenticatedVault { keys, source } = method.resolve(&config)?.authenticate(&config)?;
     install_vault_keys(&mut config, keys);
     Ok(PendingUnlock { config, source })
 }
@@ -142,23 +173,19 @@ enum Prompt {
 
 // Only an absent enrollment in automatic mode permits a password fallback.
 #[cfg(target_os = "macos")]
-fn open_enrollment(
-    record: Option<Vec<u8>>,
-    prompt: Prompt,
-    open: impl FnOnce(&[u8]) -> Result<CryptoKeys>,
-) -> Result<Option<(CryptoKeys, KeySource)>> {
+fn resolve_enrollment(record: Option<Vec<u8>>, prompt: Prompt) -> Result<ResolvedUnlock> {
     let Some(record) = record else {
         ensure!(
             !matches!(prompt, Prompt::Explicit),
             "Touch ID is not enabled. Run 'unlock --enable-touch-id' first."
         );
-        return Ok(None);
+        return Ok(ResolvedUnlock::Password(None));
     };
     ensure!(
         !matches!(prompt, Prompt::Redirected),
         "Touch ID needs an interactive terminal. Use --touch-id to explicitly request a prompt."
     );
-    Ok(Some((open(&record)?, KeySource::TouchId(record))))
+    Ok(ResolvedUnlock::TouchId(record))
 }
 
 fn password_unlock(config: &Config, password: Option<Zeroizing<String>>) -> Result<CryptoKeys> {
@@ -220,32 +247,6 @@ fn install_vault_keys(config: &mut Config, crypto_keys: CryptoKeys) {
     }
 
     config.crypto_keys = Some(crypto_keys);
-}
-
-#[cfg(all(test, target_os = "macos"))]
-mod authentication_tests {
-    use super::*;
-
-    #[test]
-    fn automatic_unlock_only_falls_back_when_unenrolled() -> Result<()> {
-        let open = |_: &[u8]| Ok(CryptoKeys::from_key_bytes([1; 32], [2; 32]));
-        assert!(open_enrollment(None, Prompt::Interactive, open)?.is_none());
-        assert!(open_enrollment(None, Prompt::Explicit, open).is_err());
-        let record = || Some(b"enrolled".to_vec());
-        assert!(open_enrollment(record(), Prompt::Redirected, open).is_err());
-        for prompt in [Prompt::Explicit, Prompt::Interactive] {
-            let (_, source) = open_enrollment(record(), prompt, open)?.context("missing keys")?;
-            assert!(matches!(source, KeySource::TouchId(bytes) if bytes == b"enrolled"));
-        }
-        let denied = open_enrollment(record(), Prompt::Interactive, |_| {
-            anyhow::bail!("cancelled")
-        });
-        assert_eq!(
-            denied.err().context("unexpected fallback")?.to_string(),
-            "cancelled"
-        );
-        Ok(())
-    }
 }
 
 #[cfg(test)]
