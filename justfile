@@ -44,7 +44,7 @@ pre-commit:
       exit 1
     fi
     cargo clippy --all-targets --all-features -- -D warnings -W clippy::pedantic -W clippy::nursery
-    cargo audit
+    env -u GIT_INDEX_FILE cargo audit
     cargo deny check all
     cargo test
     ./scripts/scan-staged-secrets.sh
