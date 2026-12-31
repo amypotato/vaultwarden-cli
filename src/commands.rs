@@ -222,6 +222,20 @@ fn ensure_plaintext_json_allowed(opts: &CommandOptions) -> Result<()> {
     )
 }
 
+impl crate::models::TokenResponse {
+    fn changes_vault(&self, config: &Config) -> bool {
+        self.key
+            .as_ref()
+            .is_some_and(|key| config.encrypted_key.as_ref() != Some(key))
+            || self
+                .kdf
+                .is_some_and(|kdf| kdf != crate::models::KdfType::Pbkdf2)
+            || self
+                .kdf_iterations
+                .is_some_and(|n| n != config.kdf_iterations.unwrap_or_default().get())
+    }
+}
+
 async fn ensure_valid_token(config: &mut Config, http_policy: HttpPolicy) -> Result<String> {
     if !token_needs_refresh(config)? {
         return config
@@ -242,6 +256,9 @@ async fn ensure_valid_token(config: &mut Config, http_policy: HttpPolicy) -> Res
             .refresh_token(&refresh_token)
             .await
             .context("Token expired and refresh failed. Please login again.")?;
+        if response.changes_vault(&current) {
+            return store.reject_changed_vault(&current);
+        }
         current.token_expiry = Some(token_expiry_from_lifetime(
             unix_now()?,
             response.expires_in,

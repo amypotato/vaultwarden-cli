@@ -264,3 +264,64 @@ async fn async_cleanup_waits_for_a_pending_writer() -> Result<()> {
     assert!(!logout_async().await?.is_logged_in());
     Ok(())
 }
+
+#[test]
+fn refresh_revokes_active_keys_and_enrollment_on_vault_changes() -> Result<()> {
+    use crate::api::HttpPolicy;
+    use crate::commands::ensure_valid_token;
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+    let _mock = MockKeyring::install()?;
+    tokio_test::block_on(async {
+        for changed in [
+            serde_json::json!({"Key": "different"}),
+            serde_json::json!({"KdfIterations": 800_000}),
+            serde_json::json!({"Kdf": 1}),
+        ] {
+            let temp = tempfile::tempdir()?;
+            let server = MockServer::start().await;
+            let mut response = serde_json::json!({
+                "access_token": "replacement", "expires_in": 3600, "token_type": "Bearer"
+            });
+            response
+                .as_object_mut()
+                .context("response")?
+                .extend(changed.as_object().context("change")?.clone());
+            Mock::given(path("/identity/connect/token"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(response))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let mut config = Config {
+                server: Some(server.uri()),
+                client_id: Some("rotation".into()),
+                access_token: Some("expired".into()),
+                refresh_token: Some("fixture".into()),
+                token_expiry: Some(0),
+                encrypted_key: Some("original".into()),
+                crypto_keys: Some(CryptoKeys::from_key_bytes([1; 32], [2; 32])),
+                ..Config::default()
+            }
+            .with_config_dir(temp.path());
+            config.save()?;
+            config.save_keys()?;
+            #[cfg(target_os = "macos")]
+            config.save_touch_id(b"sealed")?;
+            let err = ensure_valid_token(&mut config, HttpPolicy::AllowInsecure)
+                .await
+                .err()
+                .context("refresh unexpectedly succeeded")?;
+            assert!(err.to_string().contains("changed"), "{err:#}");
+            let current = Config::load_from_dir(temp.path())?;
+            assert!(!current.is_logged_in());
+            assert!(!current.is_unlocked());
+            #[cfg(target_os = "macos")]
+            assert!(config.touch_id_record()?.is_none());
+            assert!(matches!(
+                mock_entry("rotation:keys")?.get_secret(),
+                Err(keyring_core::Error::NoEntry)
+            ));
+        }
+        Ok(())
+    })
+}

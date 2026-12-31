@@ -57,6 +57,21 @@ impl SessionStore {
         Ok(current)
     }
 
+    /// A server-reported change invalidates every local unlock method. Check
+    /// the snapshot again so a delayed sync cannot revoke a newer login.
+    pub fn reject_changed_vault<T>(&self, snapshot: &Config) -> Result<T> {
+        let mut current = self.revalidate(snapshot)?;
+        if let Err(error) = current.clear_locked(&self.guard) {
+            // A keyring failure must not leave the old session usable.
+            Config::default()
+                .with_config_dir(&self.dir)
+                .save()
+                .context("Vault key changed and session revocation failed")?;
+            return Err(error).context("Vault key changed. Local credential cleanup failed");
+        }
+        anyhow::bail!("Vault key or key derivation settings changed. Please login again.")
+    }
+
     pub(super) fn clear_snapshot(&self, config: &mut Config) -> Result<()> {
         self.revalidate(config)?;
         config.clear_locked(&self.guard)

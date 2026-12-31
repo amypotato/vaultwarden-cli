@@ -108,3 +108,21 @@ fn stale_library_handles_cannot_lock_or_clear_a_replacement_session() -> Result<
     assert!(!Config::load()?.is_logged_in());
     Ok(())
 }
+
+#[test]
+fn vault_change_fails_closed_even_when_keyring_cleanup_fails() -> Result<()> {
+    use crate::config::mock_keyring::{fail_next_keyring_call, mock_entry};
+    let _mock = MockKeyring::install()?;
+    let temp = tempfile::tempdir()?;
+    let _dir = Config::scoped_config_dir_override_for_thread(temp.path());
+    let active = tokio_test::block_on(pending_login("rotation")?.commit("fixture"))?;
+    fail_next_keyring_call(&mock_entry("rotation:keys")?)?;
+    let store = SessionStore::for_sync_call(&active)?;
+    let err = store
+        .reject_changed_vault::<()>(&active)
+        .err()
+        .context("unexpected success")?;
+    assert!(err.to_string().contains("cleanup failed"));
+    assert!(!Config::load()?.is_logged_in());
+    Ok(())
+}
