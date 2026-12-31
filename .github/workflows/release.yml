@@ -40,7 +40,7 @@ jobs:
             archive: tar.gz
             cross: true
           - target: x86_64-apple-darwin
-            os: macos-latest
+            os: macos-26-intel
             archive: tar.gz
           - target: aarch64-apple-darwin
             os: macos-latest
@@ -97,6 +97,10 @@ jobs:
       - name: Build (native)
         if: ${{ !matrix.cross }}
         run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Smoke-test macOS binary
+        if: runner.os == 'macOS'
+        run: ./scripts/test-macos-binary.sh "${{ matrix.target }}" "target/${{ matrix.target }}/release/$BINARY_NAME"
 
       - name: Prepare artifacts (Unix)
         if: runner.os != 'Windows'
