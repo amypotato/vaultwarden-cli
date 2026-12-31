@@ -178,11 +178,23 @@ A password supplied with `--password` or `VAULTWARDEN_PASSWORD` takes precedence
 
 If Touch ID is locked out, unlock your Mac with your Mac login password, then retry. You can also run `vaultwarden-cli unlock --password-prompt` to use your vault master password. After changing fingerprints, run `vaultwarden-cli unlock --enable-touch-id` to replace your enrollment.
 
-Touch ID protects the **unlock** step. Once unlocked, subsequent commands use the normal saved session until you run `lock` or `logout`. There is no automatic timeout. Run `lock` before leaving your Mac unattended.
+Unlocking with Touch ID starts a normal saved session. There is no automatic timeout. Run `lock` before leaving your Mac unattended. [Protected items](#master-password-re-prompt) still require separate verification.
 
 Logging in again to the same vault preserves your Touch ID enrollment. Switching accounts or servers removes the previous enrollment. Running `logout` removes both the active keys and the enrollment.
 
 The login Keychain stores the encrypted enrollment separately from the active session. Apple's CryptoKit uses HPKE with P-256, SHA-256 and AES-GCM to encrypt the user vault key for a device-bound Secure Enclave key. The private key operation requires the current fingerprint set. The enrollment is bound to the server, account and encrypted vault key. Neither enrollment nor biometric unlock writes a plaintext key file, even when the legacy file fallback is enabled. The master password is never saved.
+
+### Master password re-prompt
+
+When an item has **Master password re-prompt** enabled in your vault, the CLI asks for your master password before revealing its values, even after a password or Touch ID unlock. It ignores `VAULTWARDEN_PASSWORD` for this check.
+
+On macOS, you can substitute a fresh fingerprint approval for each protected item. First enroll with `vaultwarden-cli unlock --enable-touch-id`. Then set `"touch_id_reprompt": true` in the existing `~/Library/Application Support/com.vaultwarden.vaultwarden-cli/config.json`. Keep the other fields intact. Set it to `false` to return to password verification. The preference resets on logout or when you switch vaults.
+
+Without an enrollment, the CLI asks for your master password. Cancelling or failing a prompt stops the command. Approvals never carry over to another command. Multiple placeholders for the same item share one approval within a single `interpolate` command.
+
+Protected values require a terminal on both stdin and stderr. This applies to `get`, TOTP, `get-uri`, JSON listings, `run`, `run-uri` and `interpolate`, including with `--skip-missing`. Plain `list` shows variable names without values. `list --search` matches protected items by name only.
+
+Re-prompt is a client-side check. It does not add another layer of encryption to the item.
 
 ### Retrieving Secrets
 
@@ -389,7 +401,7 @@ Requirements:
 cargo build --release
 ```
 
-The opt-in hardware test starts with a CLI login against the live test server and uses a disposable macOS Keychain. It needs two Touch ID approvals, one to enroll and one to unlock after locking the vault. Set `VAULTWARDEN_LIVE_TEST_URL` and `VAULTWARDEN_LIVE_ADMIN_TOKEN` for a disposable server before running it.
+Run the opt-in hardware test in a terminal with `VAULTWARDEN_LIVE_TEST_URL` and `VAULTWARDEN_LIVE_ADMIN_TOKEN` set for a disposable server. It uses a disposable macOS Keychain and requests three Touch ID approvals for enrollment, unlock and access to a protected item.
 
 ```bash
 cargo test --test live_tests -- --ignored session::touch_id_round_trip

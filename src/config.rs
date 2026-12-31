@@ -289,6 +289,9 @@ fn insecure_key_file_fallback_allowed() -> bool {
 
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct Config {
+    /// Allow a fresh Touch ID check for protected items in this vault.
+    #[serde(default)]
+    pub touch_id_reprompt: bool,
     pub server: Option<String>,
     pub client_id: Option<String>,
     pub email: Option<String>,

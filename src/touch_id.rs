@@ -9,7 +9,6 @@ use zeroize::Zeroizing;
 const BINDING_BYTES: usize = 32;
 const KEY_BYTES: usize = 64;
 const MAX_RECORD: usize = 8192;
-const RECOVERY: &str = "Use 'unlock --password-prompt' to unlock with your master password.";
 
 // Bind to the exact login and password-protected key, including its integrity
 // tag. A new encrypted key, even for the same account, requires re-enrollment.
@@ -46,25 +45,44 @@ pub fn enroll(config: &Config, keys: &CryptoKeys) -> Result<Vec<u8>> {
 }
 
 pub fn unlock(config: &Config, record: &[u8]) -> Result<CryptoKeys> {
+    open(config, record, Operation::Unlock)
+}
+
+pub fn verify_item(config: &Config, record: &[u8]) -> Result<CryptoKeys> {
+    open(config, record, Operation::Reprompt)
+}
+
+fn open(config: &Config, record: &[u8], operation: Operation) -> Result<CryptoKeys> {
     let digest = binding(config)?;
+    let recovery = operation.recovery();
     ensure!(
         (BINDING_BYTES + 1..=MAX_RECORD).contains(&record.len()) && record.starts_with(&digest),
-        "Touch ID enrollment is invalid or out of date. {RECOVERY}"
+        "Touch ID enrollment is invalid or out of date. {recovery}"
     );
     let mut raw = Zeroizing::new([0u8; KEY_BYTES]);
-    let len = native(
-        Operation::Unlock,
-        &digest,
-        &record[BINDING_BYTES..],
-        &mut raw[..],
-    )?;
+    let len = native(operation, &digest, &record[BINDING_BYTES..], &mut raw[..])?;
     CryptoKeys::from_symmetric_key(&raw[..len])
 }
 
 #[derive(Clone, Copy)]
+#[repr(u8)]
 enum Operation {
-    Enroll,
-    Unlock,
+    Unlock = 0,
+    Enroll = 1,
+    Reprompt = 2,
+}
+
+impl Operation {
+    const fn recovery(self) -> &'static str {
+        match self {
+            Self::Reprompt => {
+                "Set touch_id_reprompt to false in config.json to use your master password for protected items."
+            }
+            Self::Unlock | Self::Enroll => {
+                "Use 'unlock --password-prompt' to unlock with your master password."
+            }
+        }
+    }
 }
 
 #[allow(
@@ -79,7 +97,7 @@ fn native(
 ) -> Result<usize> {
     unsafe extern "C" {
         fn vw_touch_id(
-            enroll: bool,
+            operation: u8,
             binding: *const u8,
             input: *const u8,
             count: isize,
@@ -93,7 +111,7 @@ fn native(
     // maps to isize and the caller owns every buffer for the entire call.
     let result = unsafe {
         vw_touch_id(
-            matches!(operation, Operation::Enroll),
+            operation as u8,
             binding.as_ptr(),
             input.as_ptr(),
             input.len().try_into()?,
@@ -101,29 +119,30 @@ fn native(
             output.len().try_into()?,
         )
     };
-    native_result(result, output.len())
+    native_result(result, output.len(), operation)
 }
 
 // Negative values are the raw values of Failure in touch_id.swift.
-fn native_result(result: isize, capacity: usize) -> Result<usize> {
+fn native_result(result: isize, capacity: usize, operation: Operation) -> Result<usize> {
     const UNAVAILABLE: isize = -1;
     const INVALID: isize = -2;
     const DENIED: isize = -3;
     const LOCKED_OUT: isize = -4;
     const CANCELLED: isize = -5;
 
+    let recovery = operation.recovery();
     match result {
         UNAVAILABLE => bail!(
-            "Touch ID unavailable. Requires macOS 14+, Secure Enclave and enrolled fingerprints. {RECOVERY}"
+            "Touch ID unavailable. Requires macOS 14+, Secure Enclave and enrolled fingerprints. {recovery}"
         ),
-        INVALID => bail!("Invalid Touch ID enrollment. {RECOVERY}"),
-        DENIED => bail!("Touch ID denied or enrollment invalidated. {RECOVERY}"),
+        INVALID => bail!("Invalid Touch ID enrollment. {recovery}"),
+        DENIED => bail!("Touch ID denied or enrollment invalidated. {recovery}"),
         LOCKED_OUT => {
-            bail!("Touch ID is locked out. Unlock your Mac with its login password. {RECOVERY}")
+            bail!("Touch ID is locked out. Unlock your Mac with its login password. {recovery}")
         }
-        CANCELLED => bail!("Touch ID cancelled. {RECOVERY}"),
+        CANCELLED => bail!("Touch ID cancelled. {recovery}"),
         n if n > 0 && n.unsigned_abs() <= capacity => Ok(n.unsigned_abs()),
-        _ => bail!("Unexpected Touch ID response. {RECOVERY}"),
+        _ => bail!("Unexpected Touch ID response. {recovery}"),
     }
 }
 
@@ -193,13 +212,18 @@ mod tests {
             (0, "Unexpected"),
             (65, "Unexpected"),
         ] {
-            let error = native_result(code, KEY_BYTES)
+            let error = native_result(code, KEY_BYTES, Operation::Unlock)
                 .err()
                 .context("unexpected success")?;
             assert!(error.to_string().contains(message));
             assert!(error.to_string().contains("--password-prompt"));
+            let item_error = native_result(code, KEY_BYTES, Operation::Reprompt)
+                .err()
+                .context("unexpected approval")?;
+            assert!(item_error.to_string().contains("touch_id_reprompt"));
+            assert!(!item_error.to_string().contains("--password-prompt"));
         }
-        assert_eq!(native_result(64, KEY_BYTES)?, KEY_BYTES);
+        assert_eq!(native_result(64, KEY_BYTES, Operation::Unlock)?, KEY_BYTES);
         Ok(())
     }
 

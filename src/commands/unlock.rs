@@ -189,14 +189,6 @@ fn resolve_enrollment(record: Option<Vec<u8>>, prompt: Prompt) -> Result<Resolve
 }
 
 fn password_unlock(config: &Config, password: Option<Zeroizing<String>>) -> Result<CryptoKeys> {
-    let email = config
-        .email
-        .as_ref()
-        .context("Email not found. Please login again.")?;
-    let encrypted_key = config
-        .encrypted_key
-        .as_ref()
-        .context("Encrypted key not found. Please login again.")?;
     let password = if let Some(value) = password {
         value
     } else {
@@ -206,11 +198,22 @@ fn password_unlock(config: &Config, password: Option<Zeroizing<String>>) -> Resu
     };
 
     println!("Deriving key...");
+    derive_vault_keys(config, &password)
+}
 
+pub(super) fn derive_vault_keys(config: &Config, password: &str) -> Result<CryptoKeys> {
+    let email = config
+        .email
+        .as_ref()
+        .context("Email not found. Please login again.")?;
+    let encrypted_key = config
+        .encrypted_key
+        .as_ref()
+        .context("Encrypted key not found. Please login again.")?;
     // Derive master key from password and email. Bitwarden clients treat
     // absent iterations as the standard 600_000 default.
     let iterations = config.kdf_iterations.unwrap_or_default();
-    let master_key = MasterKey::derive(&password, email, iterations);
+    let master_key = MasterKey::derive(password, email, iterations);
 
     master_key
         .decrypt_symmetric_key(encrypted_key)
@@ -249,4 +252,4 @@ fn unlock_success_message(org_count: usize) -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

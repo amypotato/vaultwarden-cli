@@ -240,3 +240,20 @@ fn replaced_enrollment_cannot_commit_keys_even_without_a_revision_change() -> Re
     assert!(!Config::keys_path()?.exists());
     Ok(())
 }
+
+#[test]
+fn item_touch_id_preference_is_scoped_to_the_current_vault() -> Result<()> {
+    let _mock = MockKeyring::install()?;
+    let temp = tempfile::tempdir()?;
+    let _dir = Config::scoped_config_dir_override_for_thread(temp.path());
+    tokio_test::block_on(pending_login("first")?.commit("fixture"))?;
+    let mut config = Config::load()?;
+    assert!(!config.touch_id_reprompt);
+    config.touch_id_reprompt = true;
+    config.save()?;
+    tokio_test::block_on(pending_login("first")?.commit("fixture"))?;
+    assert!(Config::load()?.touch_id_reprompt);
+    tokio_test::block_on(pending_login("second")?.commit("fixture"))?;
+    assert!(!Config::load()?.touch_id_reprompt);
+    Ok(())
+}

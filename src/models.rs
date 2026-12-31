@@ -523,9 +523,30 @@ pub const fn cipher_ssh_key_data(data: &CipherData) -> Option<&SshKeyData> {
     }
 }
 
+/// Bitwarden's item-level verification requirement. Older servers may omit it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Reprompt {
+    #[default]
+    None,
+    MasterPassword,
+}
+
+impl<'de> Deserialize<'de> for Reprompt {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match u8::deserialize(deserializer)? {
+            0 => Ok(Self::None),
+            1 => Ok(Self::MasterPassword),
+            _ => Err(serde::de::Error::custom(
+                "Unsupported item re-prompt policy",
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Cipher {
     pub id: CipherId,
+    pub reprompt: Reprompt,
     pub organization_id: Option<OrgId>,
     pub deleted_date: Option<String>,
     pub name: Option<String>,
@@ -548,6 +569,8 @@ impl<'de> Deserialize<'de> for Cipher {
     {
         #[derive(Deserialize)]
         struct CipherHelper {
+            #[serde(default, alias = "Reprompt")]
+            reprompt: Reprompt,
             #[serde(alias = "Id", alias = "id")]
             id: CipherId,
             #[serde(alias = "OrganizationId", alias = "organizationId")]
@@ -616,6 +639,7 @@ impl<'de> Deserialize<'de> for Cipher {
         });
         Ok(Self {
             id: h.id,
+            reprompt: h.reprompt,
             organization_id: h.organization_id,
             deleted_date: h.deleted_date,
             name: h.name,
@@ -1269,6 +1293,7 @@ mod tests {
 
         fn create_test_cipher() -> anyhow::Result<Cipher> {
             Ok(Cipher {
+                reprompt: crate::models::Reprompt::None,
                 id: CipherId::new("test-id".to_string()).map_err(|e| anyhow::anyhow!("{e}"))?,
                 organization_id: None,
                 deleted_date: None,
@@ -1296,6 +1321,7 @@ mod tests {
 
         fn create_cipher_with_nested_data() -> anyhow::Result<Cipher> {
             Ok(Cipher {
+                reprompt: crate::models::Reprompt::None,
                 id: CipherId::new("test-id".to_string()).map_err(|e| anyhow::anyhow!("{e}"))?,
                 organization_id: None,
                 deleted_date: None,
@@ -1365,6 +1391,7 @@ mod tests {
         #[test]
         fn test_get_name_none() -> anyhow::Result<()> {
             let cipher = Cipher {
+                reprompt: crate::models::Reprompt::None,
                 id: CipherId::new("test".to_string()).map_err(|e| anyhow::anyhow!("{e}"))?,
                 organization_id: None,
                 deleted_date: None,
@@ -1430,6 +1457,7 @@ mod tests {
         #[test]
         fn test_get_uri_from_nested_uris_array() -> anyhow::Result<()> {
             let cipher = Cipher {
+                reprompt: crate::models::Reprompt::None,
                 id: CipherId::new("test".to_string()).map_err(|e| anyhow::anyhow!("{e}"))?,
                 organization_id: None,
                 deleted_date: None,

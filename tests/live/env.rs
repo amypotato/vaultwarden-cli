@@ -170,6 +170,34 @@ impl LiveTestEnv {
         cmd
     }
 
+    /// Add one protected item without changing the fixtures for unrelated tests.
+    ///
+    /// # Errors
+    /// Returns an error if the fixture credentials cannot be read or the server rejects the item.
+    pub async fn add_protected_login(&self) -> Result<String> {
+        let tokens: Value =
+            serde_json::from_slice(&std::fs::read(self.config_dir.join("tokens.json"))?)?;
+        let http = Client::new();
+        let api = ApiContext {
+            http: &http,
+            server_url: &self.server_url,
+            access_token: tokens["access_token"]
+                .as_str()
+                .context("missing test token")?,
+            keys: &self.user_keys,
+        };
+        post_cipher(
+            &api,
+            json!({
+                "type": 1,
+                "name": encrypt_str("Protected", api.keys),
+                "login": { "password": encrypt_str(FIXTURE_LOGIN_PASSWORD, api.keys) },
+                "reprompt": 1,
+            }),
+        )
+        .await
+    }
+
     /// Remove keys.json so the vault appears locked to the binary.
     pub fn lock_vault(&self) {
         let path = self.config_dir.join("keys.json");
@@ -314,7 +342,7 @@ impl LiveTestEnv {
             server_url,
             email,
             client_id: tokens.client_id,
-            client_secret: tokens.client_secret,
+            client_secret: tokens.client_secret, // secrets-ignore: issued by disposable test server
             user_uuid: tokens.user_uuid,
             admin_token,
             folder_id,

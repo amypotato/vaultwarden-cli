@@ -5,7 +5,7 @@
 
 use anyhow::{Context, Result};
 use regex::Regex;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, IsTerminal, Write};
 use std::process::{Command, ExitStatus};
@@ -19,9 +19,11 @@ use crate::crypto::CryptoKeys;
 
 use crate::models::{
     Cipher, CipherData, CipherOutput, CipherType, CollectionId, FieldOutput, FolderId, OrgId,
+    Reprompt,
 };
 
 mod login;
+mod reprompt;
 mod session;
 mod token;
 mod unlock;
@@ -199,6 +201,36 @@ struct SyncContext {
     access_token: String,
     api: ApiClient,
     sync_response: crate::models::SyncResponse,
+}
+
+impl SyncContext {
+    // The filtered endpoint can return a subset of the fields from sync.
+    // Preserve a re-prompt requirement reported by either response.
+    async fn filtered(
+        &self,
+        org: Option<&str>,
+        collection: Option<&str>,
+        kind: Option<CipherType>,
+    ) -> Result<Vec<Cipher>> {
+        let mut items = self
+            .api
+            .ciphers_filtered(&self.access_token, org, collection, kind)
+            .await?
+            .data;
+        let protected: HashSet<_> = self
+            .sync_response
+            .ciphers
+            .iter()
+            .filter(|item| item.reprompt == Reprompt::MasterPassword)
+            .map(|item| &item.id)
+            .collect();
+        for item in &mut items {
+            if protected.contains(&item.id) {
+                item.reprompt = Reprompt::MasterPassword;
+            }
+        }
+        Ok(items)
+    }
 }
 
 struct ApiContext {
@@ -440,6 +472,10 @@ fn cipher_has_usable_totp(cipher: &Cipher, keys: &CryptoKeys) -> bool {
     else {
         return false;
     };
+    // Search only needs the presence of a seed until the item is verified.
+    if cipher.reprompt == Reprompt::MasterPassword {
+        return true;
+    }
     match keys.decrypt_to_string(encrypted_totp) {
         Ok(totp) => !totp.trim().is_empty(),
         Err(err) => {
@@ -468,7 +504,10 @@ fn cipher_matches_totp_search(
         return true;
     }
 
-    for encrypted in [cipher.get_name(), cipher.get_username()] {
+    let username = (cipher.reprompt == Reprompt::None)
+        .then(|| cipher.get_username())
+        .flatten();
+    for encrypted in [cipher.get_name(), username] {
         let Some(encrypted) = encrypted else {
             continue;
         };
@@ -496,33 +535,26 @@ fn ambiguous_uri_message(uri: &str, count: usize) -> String {
     )
 }
 
-fn find_cipher_output_by_uri(
-    ciphers: &[Cipher],
+fn find_cipher_by_uri<'a>(
+    ciphers: &'a [Cipher],
     config: &Config,
     uri: &str,
     matches_filters: impl Fn(&Cipher) -> bool,
-    profile: CipherDecryptionProfile,
-) -> Result<CipherOutput> {
-    let matches: Vec<(&Cipher, &CryptoKeys)> = ciphers
+) -> Result<&'a Cipher> {
+    let matches: Vec<&Cipher> = ciphers
         .iter()
         .filter(|cipher| matches_filters(cipher))
-        .filter_map(|cipher| match get_cipher_keys(config, cipher) {
-            Ok(keys) => {
-                if cipher_uri_matches(uri, keys, cipher) {
-                    Some((cipher, keys))
-                } else {
-                    None
-                }
-            }
+        .filter(|cipher| match get_cipher_keys(config, cipher) {
+            Ok(keys) => cipher_uri_matches(uri, keys, cipher),
             Err(err) => {
                 eprintln!("Warning: No keys for cipher {}: {err}", cipher.id);
-                None
+                false
             }
         })
         .collect();
 
     match matches.as_slice() {
-        [(cipher, keys)] => decrypt_cipher_with_profile(cipher, keys, profile),
+        [cipher] => Ok(cipher),
         [] => anyhow::bail!("No item found with URI containing '{uri}'"),
         matches => anyhow::bail!("{}", ambiguous_uri_message(uri, matches.len())),
     }
@@ -534,19 +566,17 @@ fn ambiguous_item_name_message(raw_name: &str, count: usize) -> String {
     )
 }
 
-fn find_cipher_output_by_name_or_id(
-    ciphers: &[Cipher],
+fn find_cipher_by_name_or_id<'a>(
+    ciphers: &'a [Cipher],
     config: &Config,
     name_or_id: &str,
     matches_filters: impl Fn(&Cipher) -> bool,
-    profile: CipherDecryptionProfile,
-) -> Result<CipherOutput> {
+) -> Result<&'a Cipher> {
     if let Some(cipher) = ciphers
         .iter()
         .find(|c| c.id == name_or_id && matches_filters(c))
     {
-        let keys = get_cipher_keys(config, cipher)?;
-        return decrypt_cipher_with_profile(cipher, keys, profile);
+        return Ok(cipher);
     }
 
     let name_lower = name_or_id.to_lowercase();
@@ -558,92 +588,37 @@ fn find_cipher_output_by_name_or_id(
         let Ok(keys) = get_cipher_keys(config, cipher) else {
             continue;
         };
-        if let Ok(output) =
-            decrypt_cipher_with_profile(cipher, keys, CipherDecryptionProfile::list_env_names())
-            && output.name.to_lowercase() == name_lower
+        if let Ok(Some(name)) = try_decrypt(keys, cipher.get_name())
+            && name.to_lowercase() == name_lower
         {
             matching_ciphers.push(cipher);
         }
     }
 
     match matching_ciphers.as_slice() {
-        [cipher] => {
-            let keys = get_cipher_keys(config, cipher)?;
-            decrypt_cipher_with_profile(cipher, keys, profile)
-        }
+        [cipher] => Ok(cipher),
         [] => anyhow::bail!("Item '{name_or_id}' not found"),
         matches => anyhow::bail!("{}", ambiguous_item_name_message(name_or_id, matches.len())),
     }
 }
 
-async fn fetch_cipher_output_by_id(
-    api_ctx: &ApiContext,
-    cipher_id: &str,
+// The CLI probes the ID endpoint before searching by name. A malformed
+// item or a failed verification must never trigger the name lookup.
+async fn lookup_id(ctx: &ApiContext, item: &str) -> Result<Option<Cipher>> {
+    match ctx.api.cipher_by_id(&ctx.access_token, item).await {
+        Ok(cipher) => Ok(Some(cipher)),
+        Err(err) if err.is::<serde_json::Error>() => Err(err),
+        Err(_) => Ok(None),
+    }
+}
+
+async fn decrypt_selected(
+    cipher: &Cipher,
+    config: &Config,
     profile: CipherDecryptionProfile,
 ) -> Result<CipherOutput> {
-    let cipher = api_ctx
-        .api
-        .cipher_by_id(&api_ctx.access_token, cipher_id)
-        .await?;
-    let keys = get_cipher_keys(&api_ctx.config, &cipher)?;
-    decrypt_cipher_with_profile(&cipher, keys, profile)
-}
-
-/// Optional filters applied when selecting ciphers to run.
-#[derive(Default)]
-struct FilterOptions<'a> {
-    org_id: Option<&'a str>,
-    collection_id: Option<&'a str>,
-    type_filter: Option<CipherType>,
-    folder_id: Option<&'a str>,
-}
-
-async fn fetch_filtered_cipher_outputs(
-    ctx: &SyncContext,
-    filters: FilterOptions<'_>,
-    profile: CipherDecryptionProfile,
-) -> Result<Vec<CipherOutput>> {
-    let FilterOptions {
-        org_id,
-        collection_id,
-        type_filter,
-        folder_id,
-    } = filters;
-    let cipher_type = type_filter;
-    let cipher_list = ctx
-        .api
-        .ciphers_filtered(&ctx.access_token, org_id, collection_id, cipher_type)
-        .await?;
-    let mut outputs = Vec::new();
-    let mut failures = Vec::new();
-    for cipher in cipher_list
-        .data
-        .iter()
-        .filter(|cipher| cipher_matches_filters(cipher, org_id, collection_id, folder_id))
-    {
-        let output = get_cipher_keys(&ctx.config, cipher)
-            .and_then(|keys| decrypt_cipher_with_profile(cipher, keys, profile))
-            .with_context(|| {
-                format!(
-                    "selected filtered item '{}' could not be decrypted",
-                    cipher.id
-                )
-            });
-        match output {
-            Ok(output) => outputs.push(output),
-            Err(err) => failures.push(format!("{}: {err:#}", cipher.id)),
-        }
-    }
-
-    if !failures.is_empty() {
-        anyhow::bail!(
-            "filtered run could not decrypt {} selected item(s): {}",
-            failures.len(),
-            failures.join("; ")
-        );
-    }
-
-    Ok(outputs)
+    reprompt::verify(config, cipher).await?;
+    decrypt_cipher_with_profile(cipher, get_cipher_keys(config, cipher)?, profile)
 }
 
 fn get_cipher_keys<'a>(config: &'a Config, cipher: &Cipher) -> Result<&'a CryptoKeys> {
@@ -1142,21 +1117,20 @@ async fn list_with_json_empty_array(
         || cipher_type_filter.is_some()
     {
         filtered_ciphers = ctx
-            .api
-            .ciphers_filtered(
-                &ctx.access_token,
+            .filtered(
                 org_id_filter.as_deref(),
                 collection_id_filter.as_deref(),
                 cipher_type_filter,
             )
-            .await?
-            .data;
+            .await?;
         filtered_ciphers.as_slice()
     } else {
         ctx.sync_response.ciphers.as_slice()
     };
 
-    // Decrypt and filter
+    if output_mode.is_json() {
+        ensure_plaintext_json_allowed(opts)?;
+    }
     let search_lower = search.as_ref().map(|s| s.to_lowercase());
     let mut outputs: Vec<CipherOutput> = Vec::new();
     for cipher in ciphers_source.iter().filter(|c| {
@@ -1179,7 +1153,20 @@ async fn list_with_json_empty_array(
             }
         };
 
-        let profile = if output_mode.is_json() || search_lower.is_some() {
+        // Protected items are discoverable by name. Never search their
+        // decrypted values or turn a denied prompt into a skipped item.
+        let protected = cipher.reprompt == Reprompt::MasterPassword;
+        if protected
+            && let Some(term) = &search_lower
+            && !try_decrypt(keys, cipher.get_name())?
+                .is_some_and(|name| name.to_lowercase().contains(term))
+        {
+            continue;
+        }
+        let profile = if output_mode.is_json() {
+            reprompt::verify(&ctx.config, cipher).await?;
+            CipherDecryptionProfile::full()
+        } else if search_lower.is_some() && !protected {
             CipherDecryptionProfile::full()
         } else {
             CipherDecryptionProfile::list_env_names()
@@ -1199,18 +1186,9 @@ async fn list_with_json_empty_array(
         }
     }
 
-    if outputs.is_empty() {
-        if empty_json_array.is_emit() {
-            ensure_plaintext_json_allowed(opts)?;
-            println!("[]");
-            return Ok(());
-        }
+    if outputs.is_empty() && !empty_json_array.is_emit() {
         println!("No items found.");
         return Ok(());
-    }
-
-    if output_mode.is_json() {
-        ensure_plaintext_json_allowed(opts)?;
     }
 
     for line in format_list_output(&outputs, output_mode)? {
@@ -1257,13 +1235,8 @@ pub async fn get(
 ) -> Result<()> {
     if org_filter.is_none() && collection_filter.is_none() {
         let api_ctx = load_api_context(opts.allow_insecure_http).await?;
-        if let Ok(output) =
-            fetch_cipher_output_by_id(&api_ctx, item, CipherDecryptionProfile::full()).await
-        {
-            if format == OutputFormat::Json {
-                ensure_plaintext_json_allowed(opts)?;
-            }
-            return print_cipher_output(&output, format);
+        if let Some(cipher) = lookup_id(&api_ctx, item).await? {
+            return print_selected(&cipher, &api_ctx.config, format, opts).await;
         }
     }
 
@@ -1287,31 +1260,31 @@ pub async fn get(
     let filtered_ciphers;
     let ciphers = if org_id_filter.is_some() || collection_id_filter.is_some() {
         filtered_ciphers = ctx
-            .api
-            .ciphers_filtered(
-                &ctx.access_token,
+            .filtered(
                 org_id_filter.as_deref(),
                 collection_id_filter.as_deref(),
                 None,
             )
-            .await?
-            .data;
+            .await?;
         filtered_ciphers.as_slice()
     } else {
         ctx.sync_response.ciphers.as_slice()
     };
 
-    let output = find_cipher_output_by_name_or_id(
-        ciphers,
-        &ctx.config,
-        item,
-        matches,
-        CipherDecryptionProfile::full(),
-    )?;
+    let cipher = find_cipher_by_name_or_id(ciphers, &ctx.config, item, matches)?;
+    print_selected(cipher, &ctx.config, format, opts).await
+}
 
+async fn print_selected(
+    cipher: &Cipher,
+    config: &Config,
+    format: OutputFormat,
+    opts: &CommandOptions,
+) -> Result<()> {
     if format == OutputFormat::Json {
         ensure_plaintext_json_allowed(opts)?;
     }
+    let output = decrypt_selected(cipher, config, CipherDecryptionProfile::full()).await?;
     print_cipher_output(&output, format)
 }
 
@@ -1377,6 +1350,7 @@ pub async fn get_totp(query: &str, opts: &CommandOptions) -> Result<()> {
         .or_else(|| cipher.data.as_ref().and_then(|data| data.totp.as_deref()))
         .filter(|totp| !totp.trim().is_empty())
         .context("Selected login has no TOTP seed")?;
+    reprompt::verify(&ctx.config, cipher).await?;
     let keys = get_cipher_keys(&ctx.config, cipher)?;
     let seed = keys
         .decrypt_to_string(encrypted_totp)
@@ -1412,25 +1386,15 @@ pub async fn get_by_uri(
         collection_filter.as_deref(),
     )?;
 
-    let output = find_cipher_output_by_uri(
-        &ctx.sync_response.ciphers,
-        &ctx.config,
-        uri,
-        |c| {
-            cipher_matches_filters(
-                c,
-                org_id_filter.as_deref(),
-                collection_id_filter.as_deref(),
-                None,
-            )
-        },
-        CipherDecryptionProfile::full(),
-    )?;
-
-    if format == OutputFormat::Json {
-        ensure_plaintext_json_allowed(opts)?;
-    }
-    print_cipher_output(&output, format)
+    let cipher = find_cipher_by_uri(&ctx.sync_response.ciphers, &ctx.config, uri, |c| {
+        cipher_matches_filters(
+            c,
+            org_id_filter.as_deref(),
+            collection_id_filter.as_deref(),
+            None,
+        )
+    })?;
+    print_selected(cipher, &ctx.config, format, opts).await
 }
 
 fn parse_placeholder(placeholder: &str) -> Result<(&str, &str)> {
@@ -1524,54 +1488,27 @@ fn build_interpolation_indexes<'a>(
         let Ok(keys) = get_cipher_keys(config, cipher) else {
             continue;
         };
-        if let Ok(output) =
-            decrypt_cipher_with_profile(cipher, keys, CipherDecryptionProfile::list_env_names())
-        {
-            by_id.insert(output.id, cipher);
-            by_name
-                .entry(output.name.to_lowercase())
-                .or_default()
-                .push(cipher);
+        if let Ok(Some(name)) = try_decrypt(keys, cipher.get_name()) {
+            by_id.insert(cipher.id.to_string(), cipher);
+            by_name.entry(name.to_lowercase()).or_default().push(cipher);
         }
     }
 
     (by_name, by_id)
 }
 
-fn resolve_interpolation_placeholder(
+fn interpolation_item<'a>(
     raw_name: &str,
-    component: &str,
-    config: &Config,
-    by_name: &HashMap<String, Vec<&Cipher>>,
-    by_id: &HashMap<String, &Cipher>,
-) -> Result<String> {
+    by_name: &HashMap<String, Vec<&'a Cipher>>,
+    by_id: &HashMap<String, &'a Cipher>,
+) -> Result<&'a Cipher> {
     if let Some(cipher) = by_id.get(raw_name) {
-        let keys = get_cipher_keys(config, cipher)?;
-        let output = decrypt_cipher_with_profile(
-            cipher,
-            keys,
-            CipherDecryptionProfile::interpolation(&component.to_lowercase()),
-        )?;
-        return resolve_component(&output, component);
+        return Ok(cipher);
     }
-
-    let key = raw_name.to_lowercase();
-    match by_name.get(&key).map(Vec::as_slice) {
-        Some([cipher]) => {
-            let keys = get_cipher_keys(config, cipher)?;
-            let output = decrypt_cipher_with_profile(
-                cipher,
-                keys,
-                CipherDecryptionProfile::interpolation(&component.to_lowercase()),
-            )?;
-            resolve_component(&output, component)
-        }
-        Some(matches) => {
-            anyhow::bail!("{}", ambiguous_item_name_message(raw_name, matches.len()));
-        }
-        None => {
-            anyhow::bail!("item '{raw_name}' not found");
-        }
+    match by_name.get(&raw_name.to_lowercase()).map(Vec::as_slice) {
+        Some([cipher]) => Ok(cipher),
+        Some(matches) => anyhow::bail!("{}", ambiguous_item_name_message(raw_name, matches.len())),
+        None => anyhow::bail!("item '{raw_name}' not found"),
     }
 }
 
@@ -1600,39 +1537,47 @@ pub async fn interpolate(
     let placeholder_re = PLACEHOLDER_RE
         .as_ref()
         .map_err(|err| anyhow::anyhow!("invalid placeholder regex: {err}"))?;
-    let output = placeholder_re.replace_all(&input, |caps: &regex::Captures| {
-        let full_placeholder = &caps[0];
+    let mut output = String::with_capacity(input.len());
+    let mut last = 0;
+    let mut verified = HashSet::new();
+    for caps in placeholder_re.captures_iter(&input) {
+        let span = caps.get(0).context("Missing placeholder match")?;
+        output.push_str(&input[last..span.start()]);
+        last = span.end();
         let placeholder = &caps[1];
-        match parse_placeholder(placeholder) {
-            Ok((raw_name, component)) => {
-                match resolve_interpolation_placeholder(
-                    raw_name,
-                    component,
-                    &api_ctx.config,
-                    &by_name,
-                    &by_id,
-                ) {
-                    Ok(value) => value,
-                    Err(err) => track_missing_placeholder(
-                        placeholder,
-                        &err.to_string(),
-                        full_placeholder,
-                        policy,
-                        &mut missing,
-                        &mut unmatched_placeholders,
-                    ),
+        let selected = parse_placeholder(placeholder).and_then(|(name, component)| {
+            Ok((interpolation_item(name, &by_name, &by_id)?, component))
+        });
+        let value = match selected {
+            Ok((cipher, component)) => {
+                // A failed prompt must abort even with --skip-missing. Only
+                // reuse approval for fields of the same item in this render.
+                if cipher.reprompt == Reprompt::MasterPassword && verified.insert(&cipher.id) {
+                    reprompt::verify(&api_ctx.config, cipher).await?;
                 }
+                let keys = get_cipher_keys(&api_ctx.config, cipher)?;
+                decrypt_cipher_with_profile(
+                    cipher,
+                    keys,
+                    CipherDecryptionProfile::interpolation(&component.to_lowercase()),
+                )
+                .and_then(|item| resolve_component(&item, component))
             }
-            Err(err) => track_missing_placeholder(
+            Err(err) => Err(err),
+        };
+        match value {
+            Ok(value) => output.push_str(&value),
+            Err(err) => output.push_str(&track_missing_placeholder(
                 placeholder,
                 &err.to_string(),
-                full_placeholder,
+                span.as_str(),
                 policy,
                 &mut missing,
                 &mut unmatched_placeholders,
-            ),
+            )),
         }
-    });
+    }
+    output.push_str(&input[last..]);
 
     if !policy.is_skip() && !missing.is_empty() {
         anyhow::bail!("Interpolation failed:\n{}", missing.join("\n"));
@@ -1988,10 +1933,16 @@ pub async fn run_with_secrets(options: RunOptions<'_>) -> Result<CommandOutcome>
                 "At least one of --name, --org, --folder, or --collection must be specified."
             );
         }
-        if let Some(outcome) =
-            try_run_requested_ids(requested_items, command, opts, output_mode).await?
-        {
-            return Ok(outcome);
+        // Resolve batches against one sync snapshot. Never retry a rejected
+        // item through the name/URI selection path.
+        if let [item] = requested_items {
+            let ctx = load_api_context(opts.allow_insecure_http).await?;
+            if let Some(cipher) = lookup_id(&ctx, item).await? {
+                let output =
+                    decrypt_selected(&cipher, &ctx.config, CipherDecryptionProfile::run_env())
+                        .await?;
+                return run_with_decrypted_outputs(vec![output], output_mode, command);
+            }
         }
     }
 
@@ -2016,36 +1967,6 @@ pub async fn run_with_secrets(options: RunOptions<'_>) -> Result<CommandOutcome>
     .await?;
 
     run_with_decrypted_outputs(outputs, output_mode, command)
-}
-
-async fn try_run_requested_ids(
-    requested_items: &[String],
-    command: &[String],
-    opts: &CommandOptions,
-    output_mode: RunOutputMode,
-) -> Result<Option<CommandOutcome>> {
-    let api_ctx = load_api_context(opts.allow_insecure_http).await?;
-    let mut outputs = Vec::with_capacity(requested_items.len());
-    let mut all_items_found_by_id = true;
-    for item in requested_items {
-        if let Ok(output) =
-            fetch_cipher_output_by_id(&api_ctx, item, CipherDecryptionProfile::run_env()).await
-        {
-            outputs.push(output);
-        } else {
-            all_items_found_by_id = false;
-            break;
-        }
-    }
-    if all_items_found_by_id {
-        Ok(Some(run_with_decrypted_outputs(
-            outputs,
-            output_mode,
-            command,
-        )?))
-    } else {
-        Ok(None)
-    }
 }
 
 fn resolve_folder_filter(
@@ -2096,70 +2017,38 @@ async fn select_run_outputs(
     let matches_filters = |cipher: &Cipher| -> bool {
         cipher_matches_filters(cipher, org_id, collection_id, folder_id)
     };
-    let find_by_name_or_id = |name_or_id: &str| -> Result<CipherOutput> {
-        find_cipher_output_by_name_or_id(
-            &ctx.sync_response.ciphers,
-            &ctx.config,
-            name_or_id,
-            matches_filters,
-            CipherDecryptionProfile::run_env(),
-        )
-    };
-
+    let ciphers = &ctx.sync_response.ciphers;
     if search_by_uri {
         let uri = requested_items
             .first()
             .context("URI search requires a URI argument")?;
-        return Ok(vec![find_cipher_output_by_uri(
-            &ctx.sync_response.ciphers,
-            &ctx.config,
-            uri,
-            matches_filters,
-            CipherDecryptionProfile::run_env(),
-        )?]);
+        let cipher = find_cipher_by_uri(ciphers, &ctx.config, uri, matches_filters)?;
+        return Ok(vec![
+            decrypt_selected(cipher, &ctx.config, CipherDecryptionProfile::run_env()).await?,
+        ]);
     }
     if !requested_items.is_empty() {
-        return requested_items
-            .iter()
-            .map(|name| find_by_name_or_id(name))
-            .collect::<Result<Vec<_>>>();
+        let mut outputs = Vec::with_capacity(requested_items.len());
+        for item in requested_items {
+            let cipher = find_cipher_by_name_or_id(ciphers, &ctx.config, item, matches_filters)?;
+            outputs.push(
+                decrypt_selected(cipher, &ctx.config, CipherDecryptionProfile::run_env()).await?,
+            );
+        }
+        return Ok(outputs);
     }
 
-    let outputs = if folder_id.is_none() {
-        fetch_filtered_cipher_outputs(
-            ctx,
-            FilterOptions {
-                org_id,
-                collection_id,
-                type_filter: None,
-                folder_id: None,
-            },
-            CipherDecryptionProfile::run_env(),
-        )
-        .await?
+    let filtered;
+    let source = if folder_id.is_none() {
+        filtered = ctx.filtered(org_id, collection_id, None).await?;
+        &filtered
     } else {
-        decrypt_filtered_sync_ciphers(ctx, org_id, collection_id, folder_id)?
+        ciphers
     };
-    if outputs.is_empty() {
-        anyhow::bail!("No item found matching the specified filters");
-    }
-    Ok(outputs)
-}
-
-fn decrypt_filtered_sync_ciphers(
-    ctx: &SyncContext,
-    org_id: Option<&str>,
-    collection_id: Option<&str>,
-    folder_id: Option<&str>,
-) -> Result<Vec<CipherOutput>> {
     let mut outputs = Vec::new();
     let mut failures = Vec::new();
-    for cipher in ctx
-        .sync_response
-        .ciphers
-        .iter()
-        .filter(|cipher| cipher_matches_filters(cipher, org_id, collection_id, folder_id))
-    {
+    for cipher in source.iter().filter(|cipher| matches_filters(cipher)) {
+        reprompt::verify(&ctx.config, cipher).await?;
         let output = get_cipher_keys(&ctx.config, cipher)
             .and_then(|keys| {
                 decrypt_cipher_with_profile(cipher, keys, CipherDecryptionProfile::run_env())
@@ -2182,6 +2071,9 @@ fn decrypt_filtered_sync_ciphers(
             failures.len(),
             failures.join("; ")
         );
+    }
+    if outputs.is_empty() {
+        anyhow::bail!("No item found matching the specified filters");
     }
     Ok(outputs)
 }
@@ -2840,6 +2732,7 @@ mod tests {
         #[test]
         fn test_cipher_matches_filters_allows_no_filters() -> anyhow::Result<()> {
             let cipher = Cipher {
+                reprompt: crate::models::Reprompt::None,
                 id: CipherId::new("cipher-1".to_string()).map_err(|e| anyhow::anyhow!("{e}"))?,
                 organization_id: Some(
                     OrgId::new("org-1".to_string()).map_err(|e| anyhow::anyhow!("{e}"))?,
@@ -2868,6 +2761,7 @@ mod tests {
         #[test]
         fn test_cipher_matches_filters_checks_org_and_collection() -> anyhow::Result<()> {
             let cipher = Cipher {
+                reprompt: crate::models::Reprompt::None,
                 id: CipherId::new("cipher-1".to_string()).map_err(|e| anyhow::anyhow!("{e}"))?,
                 organization_id: Some(
                     OrgId::new("org-1".to_string()).map_err(|e| anyhow::anyhow!("{e}"))?,
@@ -2914,6 +2808,7 @@ mod tests {
         #[test]
         fn test_cipher_matches_filters_rejects_nonmatching_folder() -> anyhow::Result<()> {
             let cipher = Cipher {
+                reprompt: crate::models::Reprompt::None,
                 id: CipherId::new("cipher-1".to_string()).map_err(|e| anyhow::anyhow!("{e}"))?,
                 organization_id: None,
                 deleted_date: None,
@@ -3073,6 +2968,7 @@ mod tests {
 
         fn create_test_cipher(id: &str, cipher_type: CipherType) -> anyhow::Result<Cipher> {
             Ok(Cipher {
+                reprompt: crate::models::Reprompt::None,
                 id: CipherId::new(id.to_string()).map_err(|e| anyhow::anyhow!("{e}"))?,
                 organization_id: None,
                 deleted_date: None,
@@ -3614,6 +3510,7 @@ mod tests {
                 )?;
 
             let ciphers = vec![Cipher {
+                reprompt: crate::models::Reprompt::None,
                 id: CipherId::new("cipher-1".to_string()).map_err(|e| anyhow::anyhow!("{e}"))?,
                 organization_id: None,
                 deleted_date: None,
@@ -3656,6 +3553,7 @@ mod tests {
                 )?;
 
             let ciphers = vec![Cipher {
+                reprompt: crate::models::Reprompt::None,
                 id: CipherId::new("cipher-1".to_string()).map_err(|e| anyhow::anyhow!("{e}"))?,
                 organization_id: None,
                 deleted_date: None,
@@ -6252,6 +6150,7 @@ mod tests {
 
         fn create_minimal_cipher(org_id: Option<&str>) -> anyhow::Result<Cipher> {
             Ok(Cipher {
+                reprompt: crate::models::Reprompt::None,
                 id: CipherId::new("test".to_string()).map_err(|e| anyhow::anyhow!("{e}"))?,
                 organization_id: org_id
                     .map(|s| OrgId::new(s.to_string()))
@@ -7126,6 +7025,7 @@ mod tests {
 
         fn minimal_cipher(id: &str) -> anyhow::Result<Cipher> {
             Ok(Cipher {
+                reprompt: crate::models::Reprompt::None,
                 id: CipherId::new(id.to_string()).map_err(|e| anyhow::anyhow!("{e}"))?,
                 organization_id: None,
                 deleted_date: None,
@@ -7180,6 +7080,7 @@ mod tests {
             };
 
             let cipher = Cipher {
+                reprompt: crate::models::Reprompt::None,
                 id: CipherId::new("test-id".to_string()).map_err(|e| anyhow::anyhow!("{e}"))?,
                 name: Some(encrypted_name),
                 organization_id: None,
@@ -7248,6 +7149,7 @@ mod tests {
 
         fn cipher_with_login_uris(keys: &CryptoKeys, uris: &[&str]) -> anyhow::Result<Cipher> {
             Ok(Cipher {
+                reprompt: crate::models::Reprompt::None,
                 id: CipherId::new("cipher-1".to_string()).map_err(|e| anyhow::anyhow!("{e}"))?,
                 organization_id: None,
                 deleted_date: None,
@@ -7287,6 +7189,7 @@ mod tests {
         fn returns_false_when_no_uris_present() -> anyhow::Result<()> {
             let keys = keys();
             let cipher = Cipher {
+                reprompt: crate::models::Reprompt::None,
                 id: CipherId::new("cipher-1".to_string()).map_err(|e| anyhow::anyhow!("{e}"))?,
                 organization_id: None,
                 deleted_date: None,
@@ -7359,7 +7262,7 @@ mod tests {
         }
     }
 
-    mod find_cipher_output_by_uri_tests {
+    mod find_cipher_by_uri_tests {
         use super::*;
         use crate::models::{Cipher, CipherData, CipherId, LoginData, UriData};
 
@@ -7377,6 +7280,7 @@ mod tests {
 
         fn login_cipher_with_uri(id: &str, uri: &str, keys: &CryptoKeys) -> anyhow::Result<Cipher> {
             Ok(Cipher {
+                reprompt: crate::models::Reprompt::None,
                 id: CipherId::new(id.to_string()).map_err(|e| anyhow::anyhow!("{e}"))?,
                 organization_id: None,
                 deleted_date: None,
@@ -7403,14 +7307,7 @@ mod tests {
             let config = Config::default();
             let ciphers: Vec<Cipher> = vec![];
             let err = anyhow::Context::context(
-                find_cipher_output_by_uri(
-                    &ciphers,
-                    &config,
-                    "missing.com",
-                    |_| true,
-                    CipherDecryptionProfile::full(),
-                )
-                .err(),
+                find_cipher_by_uri(&ciphers, &config, "missing.com", |_| true).err(),
                 "expected error",
             )?;
             assert!(
@@ -7435,14 +7332,7 @@ mod tests {
             )?;
 
             let err = anyhow::Context::context(
-                find_cipher_output_by_uri(
-                    &[lookalike],
-                    &config,
-                    "example.com",
-                    |_| true,
-                    CipherDecryptionProfile::full(),
-                )
-                .err(),
+                find_cipher_by_uri(&[lookalike], &config, "example.com", |_| true).err(),
                 "expected error",
             )?;
             assert!(
@@ -7462,12 +7352,11 @@ mod tests {
             };
             let cipher = login_cipher_with_uri("cipher-real", "https://example.com/login", &keys)?;
 
-            let result = find_cipher_output_by_uri(
-                &[cipher],
+            let result = find_cipher_by_uri(
+                std::slice::from_ref(&cipher),
                 &config,
                 "example.com",
                 |_| true,
-                CipherDecryptionProfile::full(),
             );
             assert!(result.is_ok());
             Ok(())

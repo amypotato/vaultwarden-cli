@@ -50,7 +50,7 @@ private enum Failure: Int, Error {
 
 // Returns bytes written or a negative Failure. Pointers are borrowed only for this call.
 @_cdecl("vw_touch_id")
-public func touchID(_ enrolling: Bool, _ binding: UnsafePointer<UInt8>,
+public func touchID(_ operation: UInt8, _ binding: UnsafePointer<UInt8>,
                     _ input: UnsafePointer<UInt8>, _ count: Int,
                     _ output: UnsafeMutablePointer<UInt8>, _ capacity: Int) -> Int {
     guard #available(macOS 14, *), SecureEnclave.isAvailable else {
@@ -59,8 +59,14 @@ public func touchID(_ enrolling: Bool, _ binding: UnsafePointer<UInt8>,
     let context = LAContext()
     defer { context.invalidate() }
     context.localizedFallbackTitle = ""
-    context.localizedReason = enrolling
-        ? "Enable Touch ID for vaultwarden-cli" : "Unlock your vaultwarden-cli vault"
+    // Keep these values in sync with Operation in touch_id.rs.
+    switch operation {
+    case 0: context.localizedReason = "Unlock your vaultwarden-cli vault"
+    case 1: context.localizedReason = "Enable Touch ID for vaultwarden-cli"
+    case 2: context.localizedReason = "Access a protected vaultwarden-cli item"
+    default: return Failure.invalid.rawValue
+    }
+    let enrolling = operation == 1
     var error: NSError?
     guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error),
           context.biometryType == .touchID else {

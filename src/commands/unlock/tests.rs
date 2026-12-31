@@ -13,7 +13,7 @@ fn set_temp_config_dir(temp_dir: &tempfile::TempDir) -> config::ConfigDirOverrid
     Config::scoped_config_dir_override_for_thread(temp_dir.path().join("vaultwarden-cli"))
 }
 
-fn encrypt_symmetric_key_for_test(
+pub(in crate::commands) fn encrypt_symmetric_key_for_test(
     symmetric_key: &[u8],
     password: &str,
     email: &str,

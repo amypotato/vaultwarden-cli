@@ -364,3 +364,26 @@ async fn get_requires_login() -> anyhow::Result<()> {
         )?);
     Ok(())
 }
+
+#[tokio::test]
+async fn protected_item_rejects_noninteractive_access_even_with_password_env() -> anyhow::Result<()>
+{
+    let Some(env) = LiveTestEnv::maybe_create().await? else {
+        return Ok(());
+    };
+    let id = env.add_protected_login().await?;
+    for selector in [id.as_str(), "Protected"] {
+        env.binary_with_password()
+            .args(["get", selector, "-p"])
+            .assert()
+            .failure()
+            .stdout(predicate::str::is_empty())
+            .stderr(predicate::str::contains("interactive terminal"));
+    }
+    env.binary()
+        .args(["get", FIXTURE_LOGIN_NAME, "-p"])
+        .assert()
+        .success()
+        .stdout(FIXTURE_LOGIN_PASSWORD);
+    Ok(())
+}

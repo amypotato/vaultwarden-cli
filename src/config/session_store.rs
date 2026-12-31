@@ -179,7 +179,10 @@ impl PendingLogin {
         if previous.client_id.is_some() && previous.client_id != config.client_id {
             previous.remove_keys_for_login()?;
         }
-        if previous.client_id.is_some() && previous.vault_binding()? != config.vault_binding()? {
+        let same_vault =
+            previous.client_id.is_some() && previous.vault_binding()? == config.vault_binding()?;
+        config.touch_id_reprompt = same_vault && previous.touch_id_reprompt;
+        if previous.client_id.is_some() && !same_vault {
             #[cfg(target_os = "macos")]
             previous.delete_touch_id()?;
             previous.delete_login_credentials()?;

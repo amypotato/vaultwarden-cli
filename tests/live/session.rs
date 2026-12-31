@@ -355,13 +355,51 @@ async fn get_requires_vault_unlocked() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Only run explicitly, on a Mac with enrolled fingers. Two Touch ID prompts
-/// cover enrollment and a fresh process opening the locked vault.
+#[cfg(target_os = "macos")]
+fn verify_protected_item(env: &LiveTestEnv, id: &str) -> anyhow::Result<()> {
+    use std::process::{Command, Stdio};
+
+    let path = env.config_dir.join("config.json");
+    let mut config: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    config["touch_id_reprompt"] = true.into();
+    vaultwarden_cli::config::write_secure(&path, serde_json::to_vec(&config)?)?;
+    session_binary(env)
+        .args(["get", id, "-p"])
+        .assert()
+        .failure()
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("interactive terminal"));
+
+    // Keep the terminal for the prompt, capturing only the secret on stdout.
+    let output = Command::new(env!("CARGO_BIN_EXE_vaultwarden-cli"))
+        .env("HOME", &env.home_dir)
+        .env("XDG_CONFIG_HOME", &env.config_root)
+        .env("VAULTWARDEN_ALLOW_HTTP", "1")
+        .env_remove("VAULTWARDEN_ALLOW_INSECURE_KEY_FILE")
+        .env_remove("VAULTWARDEN_PASSWORD")
+        .stdin(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .args(["get", id, "-p"])
+        .output()?;
+    anyhow::ensure!(
+        output.status.success(),
+        "protected item verification failed"
+    );
+    assert_eq!(
+        output.stdout,
+        crate::live_env::FIXTURE_LOGIN_PASSWORD.as_bytes()
+    );
+    Ok(())
+}
+
+/// Run from a terminal on a Mac with enrolled fingers. Each operation must
+/// require a separate biometric approval, including access after unlock.
 #[cfg(target_os = "macos")]
 #[tokio::test]
-#[ignore = "requires a disposable live server and two Touch ID approvals"]
+#[ignore = "requires a disposable live server and three Touch ID approvals"]
 async fn touch_id_round_trip() -> anyhow::Result<()> {
     let env = anyhow::Context::context(LiveTestEnv::maybe_create().await?, "live server required")?;
+    let protected = env.add_protected_login().await?;
     login_locked(&env);
     let binary = || session_binary(&env);
 
@@ -400,6 +438,7 @@ async fn touch_id_round_trip() -> anyhow::Result<()> {
         .assert()
         .success()
         .stdout(crate::live_env::FIXTURE_LOGIN_PASSWORD);
+    verify_protected_item(&env, &protected)?;
     assert!(!env.config_dir.join("keys.json").exists());
     binary().arg("lock").assert().success();
     binary()
