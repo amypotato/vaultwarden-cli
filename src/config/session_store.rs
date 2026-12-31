@@ -40,19 +40,37 @@ impl SessionStore {
         self.guard.invalidate()
     }
 
-    pub fn current_login(&self, config: &Config) -> Result<Config> {
+    // Cleanup must work with missing tokens, but never on a replacement login.
+    fn revalidate(&self, snapshot: &Config) -> Result<Config> {
         let current = self.load_auth()?;
         ensure!(
-            current.is_logged_in()
-                && current.session_revision == config.session_revision
-                && current.session_binding()? == config.session_binding()?,
+            current.session_revision == snapshot.session_revision
+                && current.session_binding()? == snapshot.session_binding()?,
             "Session changed. Please try again."
         );
         Ok(current)
     }
 
+    pub fn current_login(&self, snapshot: &Config) -> Result<Config> {
+        let current = self.revalidate(snapshot)?;
+        ensure!(current.is_logged_in(), "Session changed. Please try again.");
+        Ok(current)
+    }
+
+    pub(super) fn clear_snapshot(&self, config: &mut Config) -> Result<()> {
+        self.revalidate(config)?;
+        config.clear_locked(&self.guard)
+    }
+
+    pub(super) fn lock_snapshot(&self, config: &Config) -> Result<Session<LoggedInLocked>> {
+        self.lock_config(self.revalidate(config)?)
+    }
+
     pub fn lock(&self) -> Result<Session<LoggedInLocked>> {
-        let mut config = self.load_auth()?;
+        self.lock_config(self.load_auth()?)
+    }
+
+    fn lock_config(&self, mut config: Config) -> Result<Session<LoggedInLocked>> {
         config.session_revision = self.invalidate()?;
         // Even a missing token must not prevent clearing the active keys.
         config.delete_saved_keys()?;

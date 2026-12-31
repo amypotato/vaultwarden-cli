@@ -1,7 +1,6 @@
 //! Typed session states and transitions.
-use super::{Config, SessionLock};
+use super::{Config, SessionStore};
 use anyhow::Result;
-use std::collections::HashMap;
 
 // ── Session lifecycle marker types ─────────────────────────────────────────
 //
@@ -153,16 +152,7 @@ impl Session<LoggedInUnlocked> {
     ///
     /// Returns an error if the saved keys cannot be deleted.
     pub fn lock(self) -> Result<Session<LoggedInLocked>> {
-        let mut config = self.config;
-        let guard = SessionLock::for_sync_call(&config.token_refresh_lock_file_path()?)?;
-        config.session_revision = guard.invalidate()?;
-        config.delete_saved_keys()?;
-        config.crypto_keys = None;
-        config.org_crypto_keys = HashMap::new();
-        Ok(Session {
-            config,
-            _state: std::marker::PhantomData,
-        })
+        SessionStore::for_sync_call(&self.config)?.lock_snapshot(&self.config)
     }
 
     /// Logout: clear session state and return to logged-out.

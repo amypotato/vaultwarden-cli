@@ -83,3 +83,28 @@ fn switching_accounts_removes_both_active_key_entries() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn stale_library_handles_cannot_lock_or_clear_a_replacement_session() -> Result<()> {
+    use crate::crypto::CryptoKeys;
+    let _mock = MockKeyring::install()?;
+    let temp = tempfile::tempdir()?;
+    let _dir = Config::scoped_config_dir_override_for_thread(temp.path());
+    tokio_test::block_on(pending_login("same")?.commit("fixture"))?;
+    let keys = || CryptoKeys::from_key_bytes([1; 32], [2; 32]);
+    let mut stale = Config::load()?;
+    stale.crypto_keys = Some(keys());
+    stale.save_keys()?;
+    let handle = Config::load_session()?.require_unlocked()?;
+    let mut replacement = tokio_test::block_on(pending_login("same")?.commit("fixture"))?.config;
+    replacement.crypto_keys = Some(keys());
+    replacement.save_keys()?;
+    assert!(handle.clone().lock().is_err());
+    assert!(handle.logout().is_err());
+    assert!(stale.clear().is_err());
+    let active = Config::load_session()?.require_unlocked()?;
+    assert_eq!(active.session_revision, replacement.session_revision);
+    active.lock()?.logout()?;
+    assert!(!Config::load()?.is_logged_in());
+    Ok(())
+}

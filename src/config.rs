@@ -576,11 +576,10 @@ impl Config {
     /// Returns an error if the saved keys or tokens cannot be deleted, or the
     /// config cannot be saved.
     pub fn clear(&mut self) -> Result<()> {
-        let guard = SessionLock::for_sync_call(&self.token_refresh_lock_file_path()?)?;
-        self.clear_locked(&guard)
+        SessionStore::for_sync_call(self)?.clear_snapshot(self)
     }
 
-    pub(crate) fn clear_locked(&mut self, guard: &SessionLock) -> Result<()> {
+    fn clear_locked(&mut self, guard: &SessionLock) -> Result<()> {
         self.session_revision = guard.invalidate()?;
         // All Keychain lookups need the original account identifier.
         self.delete_saved_keys()?;
