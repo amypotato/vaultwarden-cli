@@ -192,3 +192,51 @@ async fn lock_invalidates_pending_unlock_even_when_already_locked() -> Result<()
     assert!(!Config::load()?.is_unlocked());
     Ok(())
 }
+
+#[test]
+fn refreshed_token_rejects_pending_password_unlock() -> Result<()> {
+    let _mock = MockKeyring::install()?;
+    let temp = tempfile::tempdir()?;
+    let _dir = Config::scoped_config_dir_override_for_thread(temp.path());
+    let mut config = tokio_test::block_on(pending_login("refresh")?.commit("fixture"))?.config;
+    let mut current = Config::load()?;
+    current.access_token = Some("replacement".into());
+    current.save_tokens()?;
+    config.crypto_keys = Some(CryptoKeys::from_key_bytes([1; 32], [2; 32]));
+    let pending = PendingUnlock {
+        config,
+        source: KeySource::Password,
+    };
+    let err = tokio_test::block_on(pending.commit())
+        .err()
+        .context("stale unlock accepted")?;
+    assert!(err.to_string().contains("Token changed"));
+    assert!(!Config::load()?.is_unlocked());
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn replaced_enrollment_cannot_commit_keys_even_without_a_revision_change() -> Result<()> {
+    let _mock = MockKeyring::install()?;
+    let temp = tempfile::tempdir()?;
+    let _dir = Config::scoped_config_dir_override_for_thread(temp.path());
+    let mut config = tokio_test::block_on(pending_login("enrollment")?.commit("fixture"))?.config;
+    config.save_touch_id(b"original")?;
+    let source = KeySource::TouchId(config.touch_id_record()?.context("record")?);
+    config.crypto_keys = Some(CryptoKeys::from_key_bytes([1; 32], [2; 32]));
+    config.save_touch_id(b"replacement")?;
+    let pending = PendingUnlock { config, source };
+    let err = tokio_test::block_on(pending.commit())
+        .err()
+        .context("stale unlock accepted")?;
+    assert!(err.to_string().contains("enrollment changed"));
+    let current = Config::load()?;
+    assert!(!current.is_unlocked());
+    assert_eq!(
+        current.touch_id_record()?.as_deref(),
+        Some(b"replacement".as_slice())
+    );
+    assert!(!Config::keys_path()?.exists());
+    Ok(())
+}
