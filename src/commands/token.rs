@@ -28,14 +28,17 @@ fn changes_vault(response: &TokenResponse, config: &Config) -> bool {
 pub(super) async fn ensure_valid_token(
     config: &mut Config,
     http_policy: HttpPolicy,
-) -> Result<String> {
-    if !token_needs_refresh(config)? {
-        return config
-            .access_token
-            .clone()
-            .context("Not logged in. Please run 'vaultwarden-cli login' first.");
+) -> Result<&str> {
+    if token_needs_refresh(config)? {
+        refresh_token(config, http_policy).await?;
     }
+    config
+        .access_token
+        .as_deref()
+        .context("Not logged in. Please run 'vaultwarden-cli login' first.")
+}
 
+async fn refresh_token(config: &mut Config, http_policy: HttpPolicy) -> Result<()> {
     let store = SessionStore::acquire(config).await?;
     let mut current = store.current_login(config)?;
     if token_needs_refresh(&current)? {
@@ -64,7 +67,7 @@ pub(super) async fn ensure_valid_token(
     config.access_token = current.access_token;
     config.refresh_token = current.refresh_token;
     config.token_expiry = current.token_expiry;
-    config.access_token.clone().context("Missing access token")
+    Ok(())
 }
 
 fn token_needs_refresh(config: &Config) -> Result<bool> {

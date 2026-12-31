@@ -225,7 +225,9 @@ async fn load_api_context(http_policy: HttpPolicy) -> Result<ApiContext> {
     let session = Config::load_session()?;
     let unlocked = session.require_unlocked()?;
     let mut config = unlocked.config;
-    let access_token = ensure_valid_token(&mut config, http_policy).await?;
+    let access_token = ensure_valid_token(&mut config, http_policy)
+        .await?
+        .to_owned();
     let api = ApiClient::from_config_with_flags(&config, http_policy)?;
     Ok(ApiContext {
         config,
