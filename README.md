@@ -39,7 +39,7 @@ Download the archive for your operating system and processor from [GitHub Releas
 Requires Rust 1.88+. On macOS, install the Xcode Command Line Tools with Swift and the macOS 14 SDK or newer. Use full Xcode when cross-compiling for Intel from Apple Silicon if your Command Line Tools lack Intel Swift compatibility libraries.
 
 ```bash
-git clone https://github.com/haydonryan/vaultwarden-cli.git
+git clone https://github.com/amypotato/vaultwarden-cli.git
 cd vaultwarden-cli
 cargo build --release
 ```
@@ -72,31 +72,71 @@ Both packages install `vaultwarden-cli` to `/usr/bin`. The PKGBUILDs live in
 
 ### With Nix
 
-This repository is a Nix flake exposing two packages (plus a `nix develop`
-shell with the Rust toolchain and native build deps):
+The flake supports Apple Silicon and Intel Macs, plus ARM64 and x86-64 Linux.
+`default` and `app-bin` install the release pinned in [nix/release.json](nix/release.json).
 
-- `.#app-bin` — installs the prebuilt release artifact (fast, no compilation).
-  This is also the `default` package.
-- `.#app-src` — builds `vaultwarden-cli` from source via the committed
-  `Cargo.lock` (no network at build time).
+**Check the pin before using a real vault.** The initial upstream v0.5.4 binaries
+predate this fork's Touch ID and item re-prompt support. For those features,
+build this checkout until the first fork release is pinned.
 
 ```bash
-# Run the prebuilt binary (fast path)
-nix run .#app-bin -- --version
+# Run or install the pinned release from this repository
+nix run . -- --help
+nix profile install .#app-bin
 
-# Run a from-source build
-nix run .#app-src -- --version
-
-# Build either into ./result
-nix build .#app-bin
-nix build .#app-src
+# Build the current checkout using the development shell
+nix develop -c cargo build --locked --release
+./target/release/vaultwarden-cli unlock --help
 ```
 
-Both packages install the same `vaultwarden-cli` executable. To add it to your
-profile: `nix profile install .#app-bin`. The flake supports `x86_64-linux` and
-`aarch64-linux`.
+On macOS, the development shell supplies Rust and uses the installed Xcode
+or Command Line Tools for Swift and linking. Development builds use the
+deployment target set by Nixpkgs. Intel Macs use a separate Nixpkgs 26.05 pin
+because newer releases dropped Intel Mac support. Linux also provides
+`nix build .#app-src` for a sandboxed source build.
+
+To include the pinned CLI in another project's shell, add the flake input and
+select its package for your system. This example targets Apple Silicon.
+
+```nix
+{
+  inputs.vaultwarden-cli.url = "github:amypotato/vaultwarden-cli";
+  inputs.nixpkgs.follows = "vaultwarden-cli/nixpkgs";
+
+  outputs = { self, nixpkgs, vaultwarden-cli }:
+    let
+      system = "aarch64-darwin";
+      pkgs = nixpkgs.legacyPackages.${system};
+    in {
+      devShells.${system}.default = pkgs.mkShellNoCC {
+        packages = [ vaultwarden-cli.packages.${system}.default ];
+      };
+    };
+}
+```
+
+After entering `nix develop`, unlock interactively and use
+`vaultwarden-cli run --name "Development" -- ./start` to pass credentials
+to a command. Keep secrets out of flake expressions and the Nix store.
+Run `vaultwarden-cli lock` when finished. Exiting the shell leaves the vault
+session active.
 
 ## Development
+
+### Nix release updates
+
+The release workflow computes all four SHA-256 pins from the staged archives.
+After publishing, it opens a pull request updating only `nix/release.json`.
+Enable **Allow GitHub Actions to create and approve pull requests** in the
+repository's Actions settings for this step. Review and merge the pin update,
+then run `nix flake update vaultwarden-cli` in consuming projects.
+
+To check the updater locally, run `./scripts/test-nix-release.sh` with Bash,
+Python 3, jq and Nix installed. To regenerate pins from a verified release,
+run `./scripts/update-nix-release.py OWNER/REPO vMAJOR.MINOR.PATCH ARCHIVE_DIR`
+from the repository root.
+
+### Git hooks
 
 Enable the repo's pre-commit hook to run `just pre-commit` before each commit:
 
