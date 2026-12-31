@@ -48,7 +48,39 @@ fn decode_record<T: serde::de::DeserializeOwned>(content: Vec<u8>) -> Result<T> 
     Ok(serde_json::from_slice(&bytes)?)
 }
 
+fn remove_legacy_file(path: &std::path::Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => {
+            Err(err).with_context(|| format!("Failed to remove legacy file {}", path.display()))
+        }
+    }
+}
+
+fn write_credential_file(path: &std::path::Path, content: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create config directory {}", parent.display()))?;
+        set_secure_dir_permissions(parent)?;
+    }
+    write_secure(path, content.as_bytes())
+}
+
+fn exceeds_keyring_limit(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<KeyringError>(),
+        Some(KeyringError::TooLong(..))
+    )
+}
+
 impl Config {
+    fn write_keyring_record(&self, entry: fn(&str) -> Result<Entry>, content: &str) -> Result<()> {
+        let id = self.client_id.as_deref().context("client_id is not set")?;
+        entry(id)?.set_secret(content.as_bytes())?;
+        Ok(())
+    }
+
     fn keys_to_key_data(keys: &CryptoKeys) -> KeyData {
         KeyData {
             enc_key: BASE64.encode(keys.enc_key_bytes()),
@@ -107,20 +139,9 @@ impl Config {
         let content = self.serialized_keys()?;
         // Never leave plaintext keys behind after a successful secure write.
         self.remove_legacy_keys()?;
-        let entry = self
-            .client_id
-            .as_deref()
-            .context("client_id is not set")
-            .and_then(keyring_entry_for_keys);
-        let result = entry.and_then(|entry| Ok(entry.set_secret(content.as_bytes())?));
-        match result {
+        match self.write_keyring_record(keyring_entry_for_keys, &content) {
             Ok(()) => return Ok(KeyPersistenceOutcome::SystemKeyring),
-            Err(err)
-                if matches!(
-                    err.downcast_ref::<KeyringError>(),
-                    Some(KeyringError::TooLong(..))
-                ) =>
-            {
+            Err(err) if exceeds_keyring_limit(&err) => {
                 return Err(err).context("Vault keys exceed the system keyring limit");
             }
             Err(err) if policy != KeyStoragePolicy::Configured => {
@@ -146,18 +167,10 @@ impl Config {
         ));
 
         let path = self.keys_file_path()?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).with_context(|| {
-                format!("Failed to create config directory {}", parent.display())
-            })?;
-            set_secure_dir_permissions(parent)?;
-        }
-        write_secure(&path, content.as_bytes())?;
+        write_credential_file(&path, &content)?;
         Ok(KeyPersistenceOutcome::LegacyKeyFile)
     }
 
-    /// Load saved keys from the system keyring, falling back to the legacy
-    /// `keys.json` file.
     /// Load saved keys from the system keyring, falling back to the legacy
     /// `keys.json` file.
     ///
@@ -274,11 +287,7 @@ impl Config {
     }
 
     fn remove_legacy_keys(&self) -> Result<()> {
-        match fs::remove_file(self.keys_file_path()?) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(err).context("Failed to remove legacy keys.json"),
-        }
+        remove_legacy_file(&self.keys_file_path()?)
     }
 
     #[cfg(target_os = "macos")]
@@ -362,61 +371,20 @@ impl Config {
         };
         let content = Zeroizing::new(serde_json::to_string(&saved)?);
 
-        // Stage 1: determine whether we can attempt the keyring.
-        // `client_id` is used as the keyring account discriminator.
-        let keyring_entry = self.client_id.as_deref().map_or_else(
-            || {
-                emit_warning(
-                    "Warning: client_id is not set — tokens will be stored in a \
-                     file instead of the system keyring (less secure).",
-                );
-                None
-            },
-            |client_id| match keyring_entry_for_tokens(client_id) {
-                Ok(entry) => Some(entry),
-                Err(err) => {
-                    emit_warning(&format!(
-                        "Warning: Could not create keyring entry for tokens: {err}. \
-                         Falling back to file-based token storage (less secure).",
-                    ));
-                    None
-                }
-            },
-        );
-
-        // Stage 2: write to keyring if available; otherwise file.
-        if let Some(entry) = keyring_entry {
-            match entry.set_secret(content.as_bytes()) {
-                Ok(()) => {
-                    // Remove tokens.json if it exists (keyring is now authoritative)
-                    let path = self.tokens_file_path()?;
-                    if path.exists() {
-                        drop(fs::remove_file(&path));
-                    }
-                    return Ok(());
-                }
-                Err(err @ KeyringError::TooLong(..)) => {
-                    return Err(err).context("Tokens exceed the system keyring limit");
-                }
-                Err(err) => {
-                    emit_warning(&format!(
-                        "Warning: Could not store tokens in system keyring: {err}. \
-                         Falling back to file-based token storage (less secure).",
-                    ));
-                }
+        let path = self.tokens_file_path()?;
+        match self.write_keyring_record(keyring_entry_for_tokens, &content) {
+            Ok(()) => remove_legacy_file(&path),
+            Err(err) if exceeds_keyring_limit(&err) => {
+                Err(err).context("Tokens exceed the system keyring limit")
+            }
+            Err(err) => {
+                emit_warning(&format!(
+                    "Warning: Could not store tokens in system keyring: {err}. \
+                     Falling back to file-based token storage (less secure)."
+                ));
+                write_credential_file(&path, &content)
             }
         }
-
-        // File fallback — write_secure uses fchmod-via-fd to avoid the TOCTOU race.
-        let path = self.tokens_file_path()?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).with_context(|| {
-                format!("Failed to create config directory {}", parent.display())
-            })?;
-            set_secure_dir_permissions(parent)?;
-        }
-        write_secure(&path, content.as_bytes())?;
-        Ok(())
     }
 
     /// Load saved tokens from the system keyring, falling back to the legacy
@@ -497,12 +465,7 @@ impl Config {
             delete_keyring_credential(&entry, "saved tokens")?;
         }
 
-        // Also remove tokens.json if it exists
-        let path = self.tokens_file_path()?;
-        if path.exists() {
-            fs::remove_file(&path)?;
-        }
-        Ok(())
+        remove_legacy_file(&self.tokens_file_path()?)
     }
 
     pub(crate) fn delete_login_credentials(&self) -> Result<()> {

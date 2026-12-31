@@ -499,3 +499,18 @@ fn failed_enrollment_rollback_reports_recovery_and_original_error() -> Result<()
     }
     Ok(())
 }
+
+#[test]
+fn legacy_token_cleanup_failure_is_reported() -> Result<()> {
+    let _mock = MockKeyring::install()?;
+    let temp = TempDir::new()?;
+    let config = Config {
+        client_id: Some("cleanup".into()),
+        access_token: Some("fixture".into()),
+        ..Config::default()
+    }
+    .with_config_dir(temp.path());
+    fs::create_dir(config.tokens_file_path()?)?;
+    assert!(config.save_tokens().is_err());
+    Ok(())
+}
