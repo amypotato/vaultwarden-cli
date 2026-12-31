@@ -160,6 +160,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      pull-requests: write
 
     steps:
       - uses: actions/checkout@v7
@@ -182,8 +183,13 @@ jobs:
       - name: Generate checksums
         run: |
           cd release
-          sha256sum * > SHA256SUMS.txt
+          sha256sum -- * > SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+      - name: Prepare Nix pins from the same archives
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: ./scripts/update-nix-release.py "$GITHUB_REPOSITORY" "$RELEASE_TAG" release
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
@@ -192,3 +198,16 @@ jobs:
           target_commitish: ${{ inputs.release_sha }}
           files: |
             release/*
+          fail_on_unmatched_files: true
+
+      - name: Propose the published Nix binaries for review
+        uses: peter-evans/create-pull-request@e5b5aa8e18f676760a46ca8f5678522165749f77 # v8.1.5
+        with:
+          base: ${{ github.event.repository.default_branch }}
+          branch: nix/release-${{ inputs.release_tag }}
+          add-paths: nix/release.json
+          commit-message: "build(nix): pin release ${{ inputs.release_tag }}"
+          title: "build(nix): pin release ${{ inputs.release_tag }}"
+          body: |
+            Update the Linux and macOS binaries to [${{ inputs.release_tag }}](${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ inputs.release_tag }}).
+            The hashes were computed from the archives staged for this release.

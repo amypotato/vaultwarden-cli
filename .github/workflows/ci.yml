@@ -246,6 +246,7 @@ jobs:
     if: needs.detect-release-tag.outputs.tag != ''
     permissions:
       contents: write
+      pull-requests: write
     uses: ./.github/workflows/release.yml
     with:
       release_tag: ${{ needs.detect-release-tag.outputs.tag }}
