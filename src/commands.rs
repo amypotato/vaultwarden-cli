@@ -295,6 +295,20 @@ struct ApiContext {
     api: ApiClient,
 }
 
+impl ApiContext {
+    async fn sync(&self) -> Result<crate::models::SyncResponse> {
+        let response = self.api.sync(&self.access_token).await?;
+        if let Some(key) = &response.profile.key
+            && self.config.encrypted_key.as_ref() != Some(key)
+        {
+            return SessionStore::acquire(&self.config)
+                .await?
+                .reject_changed_vault(&self.config);
+        }
+        Ok(response)
+    }
+}
+
 async fn load_api_context(http_policy: HttpPolicy) -> Result<ApiContext> {
     let session = Config::load_session()?;
     let unlocked = session.require_unlocked()?;
@@ -310,7 +324,7 @@ async fn load_api_context(http_policy: HttpPolicy) -> Result<ApiContext> {
 
 async fn load_sync_context(http_policy: HttpPolicy) -> Result<SyncContext> {
     let ctx = load_api_context(http_policy).await?;
-    let sync_response = ctx.api.sync(&ctx.access_token).await?;
+    let sync_response = ctx.sync().await?;
     Ok(SyncContext {
         config: ctx.config,
         access_token: ctx.access_token,
@@ -1664,7 +1678,7 @@ pub async fn interpolate(
     let api_ctx = load_api_context(opts.allow_insecure_http).await?;
     let input =
         fs::read_to_string(file).with_context(|| format!("Failed to read file '{file}'"))?;
-    let sync_response = api_ctx.api.sync(&api_ctx.access_token).await?;
+    let sync_response = api_ctx.sync().await?;
     let (by_name, by_id) = build_interpolation_indexes(&sync_response.ciphers, &api_ctx.config);
     let mut missing: Vec<String> = Vec::new();
     let mut unmatched_placeholders: Vec<String> = Vec::new();

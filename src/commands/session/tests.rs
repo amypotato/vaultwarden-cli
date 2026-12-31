@@ -325,3 +325,48 @@ fn refresh_revokes_active_keys_and_enrollment_on_vault_changes() -> Result<()> {
         Ok(())
     })
 }
+
+#[test]
+fn sync_rejects_rotated_keys_without_revoking_a_replacement_login() -> Result<()> {
+    use crate::{api::HttpPolicy, commands::load_api_context};
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+    let _mock = MockKeyring::install()?;
+    tokio_test::block_on(async {
+        let temp = tempfile::tempdir()?;
+        let _dir = set_temp_config_dir(&temp);
+        let server = MockServer::start().await;
+        Mock::given(path("/api/sync"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "Ciphers": [], "Folders": [],
+                "Profile": {"Id": "user", "Email": "user@example.com", "Key": "rotated"}
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let mut config = Config {
+            server: Some(server.uri()),
+            client_id: Some("sync".into()),
+            access_token: Some("valid".into()),
+            encrypted_key: Some("original".into()),
+            crypto_keys: Some(CryptoKeys::from_key_bytes([1; 32], [2; 32])),
+            ..Config::default()
+        };
+        config.save()?;
+        config.save_keys()?;
+        let ctx = load_api_context(HttpPolicy::AllowInsecure).await?;
+        #[cfg(target_os = "macos")]
+        config.save_touch_id(b"sealed")?;
+        assert!(ctx.sync().await.is_err());
+        assert!(!Config::load()?.is_logged_in());
+        #[cfg(target_os = "macos")]
+        assert!(config.touch_id_record()?.is_none());
+
+        config.encrypted_key = Some("rotated".into());
+        config.save()?;
+        config.save_keys()?;
+        assert!(ctx.sync().await.is_err());
+        Config::load_session()?.require_unlocked()?;
+        Ok(())
+    })
+}
