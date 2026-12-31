@@ -13,6 +13,26 @@ use std::str::FromStr;
 use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::api::{ApiClient, HttpPolicy};
+use crate::config::{Config, SessionStore};
+use crate::crypto::CryptoKeys;
+
+use crate::models::{
+    Cipher, CipherData, CipherOutput, CipherType, CollectionId, FieldOutput, FolderId, OrgId,
+};
+
+mod login;
+mod session;
+mod token;
+mod unlock;
+
+pub use login::login;
+pub use session::{lock, lock_async, logout, logout_async, status};
+use token::{ensure_valid_token, token_expiry_from_lifetime};
+pub use unlock::{
+    UnlockMethod, disable_touch_id, disable_touch_id_async, unlock, unlock_with_method,
+};
+
 fn system_time_to_unix_seconds(time: SystemTime) -> Result<i64> {
     let duration = time
         .duration_since(UNIX_EPOCH)
@@ -23,24 +43,6 @@ fn system_time_to_unix_seconds(time: SystemTime) -> Result<i64> {
 fn unix_now() -> Result<i64> {
     system_time_to_unix_seconds(SystemTime::now())
 }
-
-use crate::api::{ApiClient, HttpPolicy};
-use crate::config::{Config, SessionStore};
-use crate::crypto::CryptoKeys;
-
-mod login;
-mod token;
-use token::{ensure_valid_token, token_expiry_from_lifetime};
-mod session;
-mod unlock;
-use crate::models::{
-    Cipher, CipherData, CipherOutput, CipherType, CollectionId, FieldOutput, FolderId, OrgId,
-};
-pub use login::login;
-pub use session::{lock, lock_async, logout, logout_async, status};
-pub use unlock::{
-    UnlockMethod, disable_touch_id, disable_touch_id_async, unlock, unlock_with_method,
-};
 
 /// Policy for plaintext JSON output when stdout is not a terminal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

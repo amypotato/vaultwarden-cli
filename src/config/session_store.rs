@@ -89,11 +89,7 @@ impl SessionStore {
         config.session_revision = self.invalidate()?;
         // Even a missing token must not prevent clearing the active keys.
         config.delete_saved_keys()?;
-        Session {
-            config,
-            _state: std::marker::PhantomData,
-        }
-        .require_logged_in()
+        Session::new(config).require_logged_in()
     }
 
     pub fn logout(&self) -> Result<(Session<LoggedOut>, LogoutOutcome)> {
@@ -109,13 +105,7 @@ impl SessionStore {
             config.session_revision = self.invalidate()?;
             LogoutOutcome::AlreadyLoggedOut
         };
-        Ok((
-            Session {
-                config,
-                _state: std::marker::PhantomData,
-            },
-            outcome,
-        ))
+        Ok((Session::new(config), outcome))
     }
 
     #[cfg(target_os = "macos")]
@@ -183,11 +173,7 @@ impl PendingLogin {
             );
         }
 
-        Session {
-            config,
-            _state: std::marker::PhantomData,
-        }
-        .require_logged_in()
+        Session::new(config).require_logged_in()
     }
 }
 
@@ -237,10 +223,7 @@ impl PendingUnlock {
             }
         }
 
-        Ok(Session {
-            config: self.config,
-            _state: std::marker::PhantomData,
-        })
+        Session::new(self.config).require_unlocked()
     }
 }
 

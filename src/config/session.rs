@@ -8,7 +8,7 @@ use anyhow::Result;
 // replacing runtime is_logged_in() / is_unlocked() checks with type-safe
 // method dispatch.
 
-/// Marker trait for session states (sealed).
+/// Marker trait for session states.
 pub trait SessionState: std::fmt::Debug + Clone + Send + 'static {}
 
 /// Not logged in — no server or access token.
@@ -46,6 +46,15 @@ pub struct Session<S: SessionState> {
     pub _state: std::marker::PhantomData<S>,
 }
 
+impl<S: SessionState> Session<S> {
+    pub(super) const fn new(config: Config) -> Self {
+        Self {
+            config,
+            _state: std::marker::PhantomData,
+        }
+    }
+}
+
 // ── Runtime-to-compile-time bridges ────────────────────────────────────────
 
 impl Session<LoggedOut> {
@@ -59,10 +68,7 @@ impl Session<LoggedOut> {
     /// server).
     pub fn require_logged_in(self) -> Result<Session<LoggedInLocked>> {
         if self.config.is_logged_in() {
-            Ok(Session {
-                config: self.config,
-                _state: std::marker::PhantomData,
-            })
+            Ok(self.into_logged_in_locked())
         } else {
             anyhow::bail!("Not logged in. Please run 'vaultwarden-cli login' first.");
         }
@@ -100,10 +106,7 @@ impl Config {
     ///
     /// Returns an error if the config cannot be loaded from disk.
     pub fn load_session() -> Result<Session<LoggedOut>> {
-        Ok(Session {
-            config: Self::load()?,
-            _state: std::marker::PhantomData,
-        })
+        Ok(Session::new(Self::load()?))
     }
 }
 
@@ -113,10 +116,7 @@ impl Session<LoggedOut> {
     /// has already populated the Config fields.
     #[must_use]
     pub fn into_logged_in_locked(self) -> Session<LoggedInLocked> {
-        Session {
-            config: self.config,
-            _state: std::marker::PhantomData,
-        }
+        Session::new(self.config)
     }
 }
 
@@ -125,10 +125,7 @@ impl Session<LoggedInLocked> {
     /// unlock.  This does NOT perform the unlock — it's a type-safe wrapper.
     #[must_use]
     pub fn into_unlocked(self) -> Session<LoggedInUnlocked> {
-        Session {
-            config: self.config,
-            _state: std::marker::PhantomData,
-        }
+        Session::new(self.config)
     }
 
     /// Logout: clear session state and return to logged-out.
@@ -138,10 +135,7 @@ impl Session<LoggedInLocked> {
     /// Returns an error if clearing the persisted session state fails.
     pub fn logout(mut self) -> Result<Session<LoggedOut>> {
         self.config.clear()?;
-        Ok(Session {
-            config: self.config,
-            _state: std::marker::PhantomData,
-        })
+        Ok(Session::new(self.config))
     }
 }
 
@@ -162,10 +156,7 @@ impl Session<LoggedInUnlocked> {
     /// Returns an error if clearing the persisted session state fails.
     pub fn logout(mut self) -> Result<Session<LoggedOut>> {
         self.config.clear()?;
-        Ok(Session {
-            config: self.config,
-            _state: std::marker::PhantomData,
-        })
+        Ok(Session::new(self.config))
     }
 }
 
@@ -174,16 +165,9 @@ mod tests {
     use super::*;
     use crate::crypto::CryptoKeys;
 
-    fn logged_out(config: Config) -> Session<LoggedOut> {
-        Session {
-            config,
-            _state: std::marker::PhantomData,
-        }
-    }
-
     #[test]
     fn require_logged_in_accepts_both_token_and_server() -> anyhow::Result<()> {
-        let session = logged_out(Config {
+        let session = Session::<LoggedOut>::new(Config {
             access_token: Some("token".to_string()),
             server: Some("https://vault.example.com".to_string()),
             ..Default::default()
@@ -199,7 +183,7 @@ mod tests {
 
     #[test]
     fn require_logged_in_rejects_token_without_server() -> anyhow::Result<()> {
-        let session = logged_out(Config {
+        let session = Session::<LoggedOut>::new(Config {
             access_token: Some("token".to_string()),
             server: None,
             ..Default::default()
@@ -217,7 +201,7 @@ mod tests {
 
     #[test]
     fn require_logged_in_rejects_server_without_token() -> anyhow::Result<()> {
-        let session = logged_out(Config {
+        let session = Session::<LoggedOut>::new(Config {
             access_token: None,
             server: Some("https://vault.example.com".to_string()),
             ..Default::default()
@@ -235,7 +219,7 @@ mod tests {
 
     #[test]
     fn require_unlocked_rejects_keys_without_login() -> Result<()> {
-        let session = logged_out(Config {
+        let session = Session::<LoggedOut>::new(Config {
             crypto_keys: Some(CryptoKeys::from_key_bytes([1; 32], [2; 32])),
             ..Default::default()
         });
@@ -247,7 +231,7 @@ mod tests {
 
     #[test]
     fn require_unlocked_accepts_present_keys() -> anyhow::Result<()> {
-        let session = logged_out(Config {
+        let session = Session::<LoggedOut>::new(Config {
             server: Some("https://vault.example".into()),
             access_token: Some("test".into()),
             crypto_keys: Some(CryptoKeys::from_key_bytes([1u8; 32], [2u8; 32])),
@@ -261,7 +245,7 @@ mod tests {
 
     #[test]
     fn require_unlocked_rejects_server_without_token_as_not_logged_in() -> anyhow::Result<()> {
-        let session = logged_out(Config {
+        let session = Session::<LoggedOut>::new(Config {
             crypto_keys: None,
             access_token: None,
             server: Some("https://vault.example.com".to_string()),
@@ -280,7 +264,7 @@ mod tests {
 
     #[test]
     fn require_unlocked_rejects_token_without_server_as_not_logged_in() -> anyhow::Result<()> {
-        let session = logged_out(Config {
+        let session = Session::<LoggedOut>::new(Config {
             crypto_keys: None,
             access_token: Some("token".to_string()),
             server: None,
@@ -299,7 +283,7 @@ mod tests {
 
     #[test]
     fn require_unlocked_reports_locked_vault_when_logged_in_without_keys() -> anyhow::Result<()> {
-        let session = logged_out(Config {
+        let session = Session::<LoggedOut>::new(Config {
             crypto_keys: None,
             access_token: Some("token".to_string()),
             server: Some("https://vault.example.com".to_string()),

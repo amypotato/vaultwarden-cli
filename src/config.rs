@@ -13,17 +13,18 @@ use std::path::{Path, PathBuf};
 mod credentials;
 #[cfg(test)]
 pub(crate) mod mock_keyring;
+mod session;
+mod session_lock;
+mod session_store;
+mod vault_binding;
+
 pub(crate) use credentials::server_secret_entry;
 pub use credentials::{
     KeyPersistenceOutcome, delete_client_secret, get_client_secret, store_client_secret,
 };
-mod session;
-mod session_lock;
-pub use session_lock::SessionRevision;
-mod vault_binding;
 pub use session::{LoggedInLocked, LoggedInUnlocked, LoggedOut, Session, SessionState};
 use session_lock::SessionLock;
-mod session_store;
+pub use session_lock::SessionRevision;
 pub(crate) use session_store::{
     KeySource, LogoutOutcome, PendingLogin, PendingUnlock, SessionStore,
 };
@@ -450,10 +451,10 @@ impl Config {
 
     /// Authentication and cleanup never need to fetch existing decryption keys.
     pub(crate) fn load_auth_session() -> Result<Session<LoggedOut>> {
-        Ok(Session {
-            config: Self::read_config(Self::config_dir()?, KeyLoading::Skip)?,
-            _state: std::marker::PhantomData,
-        })
+        Ok(Session::new(Self::read_config(
+            Self::config_dir()?,
+            KeyLoading::Skip,
+        )?))
     }
 
     fn read_config(config_dir: PathBuf, keys: KeyLoading) -> Result<Self> {
