@@ -8,7 +8,7 @@ use anyhow::Result;
 ///
 /// Returns an error if not logged in or saved keys cannot be removed.
 pub fn lock() -> Result<Session<LoggedInLocked>> {
-    finish_lock(&SessionStore::for_sync_call(&Config::default())?)
+    finish_lock(&SessionStore::open_sync()?)
 }
 
 /// Wait asynchronously for any pending session write, then lock.
@@ -16,7 +16,7 @@ pub fn lock() -> Result<Session<LoggedInLocked>> {
 /// # Errors
 /// Returns an error if acquiring the lock or updating session state fails.
 pub async fn lock_async() -> Result<Session<LoggedInLocked>> {
-    finish_lock(&SessionStore::acquire(&Config::default()).await?)
+    finish_lock(&SessionStore::open().await?)
 }
 
 fn finish_lock(store: &SessionStore) -> Result<Session<LoggedInLocked>> {
@@ -41,7 +41,7 @@ impl std::fmt::Display for LogoutOutcome {
 /// Returns an error if the session cannot be loaded, the stored client
 /// secret cannot be deleted, or the config cannot be cleared.
 pub fn logout() -> Result<Session<LoggedOut>> {
-    finish_logout(&SessionStore::for_sync_call(&Config::default())?)
+    finish_logout(&SessionStore::open_sync()?)
 }
 
 /// Wait asynchronously for any pending session write, then logout.
@@ -49,7 +49,7 @@ pub fn logout() -> Result<Session<LoggedOut>> {
 /// # Errors
 /// Returns an error if acquiring the lock or updating session state fails.
 pub async fn logout_async() -> Result<Session<LoggedOut>> {
-    finish_logout(&SessionStore::acquire(&Config::default()).await?)
+    finish_logout(&SessionStore::open().await?)
 }
 
 fn finish_logout(store: &SessionStore) -> Result<Session<LoggedOut>> {

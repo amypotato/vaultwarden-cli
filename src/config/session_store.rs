@@ -2,7 +2,7 @@
 //! is pinned so async tasks cannot accidentally use another thread's override.
 use super::{
     Config, KeyLoading, KeyPersistenceOutcome, LoggedInLocked, LoggedInUnlocked, LoggedOut,
-    Session, SessionLock, SessionRevision, delete_client_secret,
+    SESSION_LOCK_FILE, Session, SessionRevision, delete_client_secret, session_lock::SessionLock,
 };
 use anyhow::{Context, Result, ensure};
 use std::path::PathBuf;
@@ -18,18 +18,30 @@ pub enum LogoutOutcome {
 }
 
 impl SessionStore {
-    pub async fn acquire(config: &Config) -> Result<Self> {
-        Ok(Self {
-            dir: config.effective_config_dir()?,
-            guard: SessionLock::acquire(config).await?,
-        })
+    pub async fn open() -> Result<Self> {
+        Self::acquire_in(Config::config_dir()?).await
     }
 
-    pub fn for_sync_call(config: &Config) -> Result<Self> {
-        Ok(Self {
-            dir: config.effective_config_dir()?,
-            guard: SessionLock::for_sync_call(&config.token_refresh_lock_file_path()?)?,
-        })
+    pub async fn acquire(config: &Config) -> Result<Self> {
+        Self::acquire_in(config.effective_config_dir()?).await
+    }
+
+    async fn acquire_in(dir: PathBuf) -> Result<Self> {
+        let guard = SessionLock::acquire(dir.join(SESSION_LOCK_FILE)).await?;
+        Ok(Self { dir, guard })
+    }
+
+    pub fn open_sync() -> Result<Self> {
+        Self::sync_in(Config::config_dir()?)
+    }
+
+    pub(super) fn for_sync_call(config: &Config) -> Result<Self> {
+        Self::sync_in(config.effective_config_dir()?)
+    }
+
+    fn sync_in(dir: PathBuf) -> Result<Self> {
+        let guard = SessionLock::for_sync_call(&dir.join(SESSION_LOCK_FILE))?;
+        Ok(Self { dir, guard })
     }
 
     fn load_auth(&self) -> Result<Config> {
@@ -114,6 +126,23 @@ impl SessionStore {
         ensure!(config.client_id.is_some(), "Not logged in.");
         self.invalidate()?;
         config.delete_touch_id()
+    }
+}
+
+impl Config {
+    fn clear_locked(&mut self, guard: &SessionLock) -> Result<()> {
+        self.session_revision = guard.invalidate()?;
+        // All Keychain lookups need the original account identifier.
+        self.delete_saved_keys()?;
+        #[cfg(target_os = "macos")]
+        self.delete_touch_id()?;
+        self.delete_login_credentials()?;
+        *self = Self {
+            session_revision: self.session_revision,
+            config_dir_override: self.config_dir_override.take(),
+            ..Self::default()
+        };
+        self.save()
     }
 }
 

@@ -1,6 +1,6 @@
 //! Serialize changes to the persisted session. Keep the existing lock filename
 //! so token refreshes and older clients still contend for the same file.
-use super::{Config, write_secure};
+use super::write_secure;
 use anyhow::{Context, Result};
 use fs4::FileExt as Fs4FileExt;
 use std::fs::{self, File, OpenOptions};
@@ -43,8 +43,7 @@ pub struct SessionLock {
 }
 
 impl SessionLock {
-    pub async fn acquire(config: &Config) -> Result<Self> {
-        let path = config.token_refresh_lock_file_path()?;
+    pub async fn acquire(path: PathBuf) -> Result<Self> {
         tokio::task::spawn_blocking(move || Self::wait(&path))
             .await
             .context("Session lock task failed")?
@@ -124,9 +123,8 @@ mod token_refresh_lock_tests {
     #[tokio::test]
     async fn sync_cleanup_cannot_block_a_single_threaded_refresh() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let config = Config::default().with_config_dir(temp.path());
-        let refresh = SessionLock::acquire(&config).await?;
-        let path = config.token_refresh_lock_file_path()?;
+        let path = temp.path().join("lock");
+        let refresh = SessionLock::acquire(path.clone()).await?;
         assert!(SessionLock::for_sync_call(&path).is_err());
         drop(refresh);
         drop(SessionLock::for_sync_call(&path)?);
@@ -136,9 +134,8 @@ mod token_refresh_lock_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn sync_cleanup_cannot_stall_a_joined_refresh() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let config = Config::default().with_config_dir(temp.path());
-        let refresh = SessionLock::acquire(&config).await?;
-        let path = config.token_refresh_lock_file_path()?;
+        let path = temp.path().join("lock");
+        let refresh = SessionLock::acquire(path.clone()).await?;
         let (attempt, ()) = tokio::join!(async { SessionLock::for_sync_call(&path) }, async {
             tokio::task::yield_now().await;
             drop(refresh);

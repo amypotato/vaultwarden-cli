@@ -23,7 +23,6 @@ pub use credentials::{
     KeyPersistenceOutcome, delete_client_secret, get_client_secret, store_client_secret,
 };
 pub use session::{LoggedInLocked, LoggedInUnlocked, LoggedOut, Session, SessionState};
-use session_lock::SessionLock;
 pub use session_lock::SessionRevision;
 pub(crate) use session_store::{
     KeySource, LogoutOutcome, PendingLogin, PendingUnlock, SessionStore,
@@ -51,6 +50,7 @@ thread_local! {
     static CONFIG_DIR_OVERRIDE: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
 }
 
+const SESSION_LOCK_FILE: &str = "token-refresh.lock";
 const ALLOW_INSECURE_KEY_FILE_ENV: &str = "VAULTWARDEN_ALLOW_INSECURE_KEY_FILE";
 
 /// Lock the warning-capture mutex, recovering from poisoning.
@@ -427,7 +427,7 @@ impl Config {
     ///
     /// Returns an error if the config directory cannot be determined.
     pub fn token_refresh_lock_path() -> Result<PathBuf> {
-        Ok(Self::config_dir()?.join("token-refresh.lock"))
+        Ok(Self::config_dir()?.join(SESSION_LOCK_FILE))
     }
 
     /// Load the config from the default config directory.
@@ -530,7 +530,7 @@ impl Config {
     ///
     /// Returns an error if the effective config directory cannot be determined.
     pub fn token_refresh_lock_file_path(&self) -> Result<PathBuf> {
-        Ok(self.effective_config_dir()?.join("token-refresh.lock"))
+        Ok(self.effective_config_dir()?.join(SESSION_LOCK_FILE))
     }
 
     pub fn config_path_in(config_dir: impl AsRef<Path>) -> PathBuf {
@@ -580,29 +580,6 @@ impl Config {
     /// config cannot be saved.
     pub fn clear(&mut self) -> Result<()> {
         SessionStore::for_sync_call(self)?.clear_snapshot(self)
-    }
-
-    fn clear_locked(&mut self, guard: &SessionLock) -> Result<()> {
-        self.session_revision = guard.invalidate()?;
-        // All Keychain lookups need the original account identifier.
-        self.delete_saved_keys()?;
-        #[cfg(target_os = "macos")]
-        self.delete_touch_id()?;
-        self.delete_login_credentials()?;
-        self.server = None;
-        self.client_id = None;
-        self.login_id = None;
-        self.email = None;
-        self.access_token = None;
-        self.refresh_token = None;
-        self.token_expiry = None;
-        self.crypto_keys = None;
-        self.org_crypto_keys.clear();
-        self.encrypted_key = None;
-        self.encrypted_private_key = None;
-        self.org_keys.clear();
-        self.kdf_iterations = None;
-        self.save()
     }
 
     #[must_use]
