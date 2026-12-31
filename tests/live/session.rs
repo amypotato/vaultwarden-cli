@@ -58,8 +58,9 @@ async fn status_when_logged_in_unlocked() -> anyhow::Result<()> {
 
 fn session_binary(env: &LiveTestEnv) -> assert_cmd::Command {
     let mut cmd = env.binary();
-    #[cfg(target_os = "macos")]
-    cmd.env_remove("VAULTWARDEN_ALLOW_INSECURE_KEY_FILE");
+    if cfg!(target_os = "macos") {
+        cmd.env_remove("VAULTWARDEN_ALLOW_INSECURE_KEY_FILE");
+    }
     cmd
 }
 

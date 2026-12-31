@@ -1,4 +1,5 @@
 use crate::commands::tests::ENV_LOCK;
+#[cfg(target_os = "macos")]
 use crate::config::mock_keyring::MockKeyring;
 use crate::{config, crypto::KdfIterations, models::OrgId};
 
