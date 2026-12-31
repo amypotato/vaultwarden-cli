@@ -15,6 +15,22 @@ impl VaultBinding {
 }
 
 impl Config {
+    // A login replaces active credentials but preserves the enrollment for
+    // the same vault. Old configurations retain their original binding.
+    pub(super) fn session_binding(&self) -> Result<VaultBinding> {
+        use sha2::{Digest, Sha256};
+        let vault = self.vault_binding()?;
+        let Some(id) = self.login_id else {
+            return Ok(vault);
+        };
+        let digest = Sha256::new()
+            .chain_update(b"vaultwarden-cli/session/v1")
+            .chain_update(vault.as_bytes())
+            .chain_update(id)
+            .finalize();
+        Ok(VaultBinding(digest.into()))
+    }
+
     /// Identify the vault whose keys may be reused across token refreshes.
     /// The domain is part of the original Touch ID enrollment format.
     ///

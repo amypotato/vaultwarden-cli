@@ -45,7 +45,7 @@ impl SessionStore {
         ensure!(
             current.is_logged_in()
                 && current.session_revision == config.session_revision
-                && current.vault_binding()? == config.vault_binding()?,
+                && current.session_binding()? == config.session_binding()?,
             "Session changed. Please try again."
         );
         Ok(current)
@@ -118,15 +118,19 @@ impl PendingLogin {
             previous.session_revision == self.started_at,
             "Session changed during login. Please try again."
         );
+        let mut id = [0; 16];
+        getrandom::fill(&mut id).map_err(|e| anyhow::anyhow!("Failed to create login ID: {e}"))?;
+        config.login_id = Some(id);
         config.session_revision = store.invalidate()?;
-        // Cleanup depends on the persisted identity, even when its tokens are gone.
-        #[cfg(target_os = "macos")]
-        if previous.client_id.is_some() {
-            previous.delete_saved_keys()?;
-            if previous.vault_binding()? != config.vault_binding()? {
-                previous.delete_touch_id()?;
-                previous.delete_login_credentials()?;
-            }
+        // The incoming account can have orphaned keys even on a first login.
+        config.remove_keys_for_login()?;
+        if previous.client_id.is_some() && previous.client_id != config.client_id {
+            previous.remove_keys_for_login()?;
+        }
+        if previous.client_id.is_some() && previous.vault_binding()? != config.vault_binding()? {
+            #[cfg(target_os = "macos")]
+            previous.delete_touch_id()?;
+            previous.delete_login_credentials()?;
         }
         config.save()?;
 

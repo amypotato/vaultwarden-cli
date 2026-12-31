@@ -322,6 +322,10 @@ pub struct Config {
     #[serde(skip)]
     #[doc(hidden)]
     pub config_dir_override: Option<PathBuf>,
+    /// Distinguish active credentials across logins, even after config removal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[doc(hidden)]
+    pub login_id: Option<[u8; 16]>,
     /// Snapshot taken before reading credentials, used to reject stale session writes.
     #[serde(skip)]
     #[doc(hidden)]
@@ -585,6 +589,7 @@ impl Config {
         self.delete_login_credentials()?;
         self.server = None;
         self.client_id = None;
+        self.login_id = None;
         self.email = None;
         self.access_token = None;
         self.refresh_token = None;

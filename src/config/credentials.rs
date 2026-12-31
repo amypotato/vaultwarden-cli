@@ -78,7 +78,7 @@ impl Config {
             .collect();
 
         let saved = SavedKeys {
-            vault: Some(self.vault_binding()?),
+            vault: Some(self.session_binding()?),
             user_keys,
             org_keys,
         };
@@ -222,7 +222,7 @@ impl Config {
 
     fn restore_keys(&mut self, saved: SavedKeys) -> Result<()> {
         anyhow::ensure!(
-            saved.vault == Some(self.vault_binding()?),
+            saved.vault == Some(self.session_binding()?),
             "Saved keys belong to a different or older session. Unlock again."
         );
         // Validate the entire record before installing any decrypted key.
@@ -242,10 +242,18 @@ impl Config {
         Ok(())
     }
 
-    /// Delete saved keys from the system keyring and the legacy `keys.json`
-    /// file.
-    /// Delete saved keys from the system keyring and the legacy `keys.json`
-    /// file.
+    /// Delete active credentials before replacing the login. A headless
+    /// Linux session can lack a Secret Service entirely. The new login ID
+    /// prevents reusing old records if the service later becomes available.
+    pub(super) fn remove_keys_for_login(&self) -> Result<()> {
+        #[cfg(all(target_os = "linux", not(test)))]
+        if ensure_native_keyring_store().is_err() {
+            return self.remove_legacy_keys();
+        }
+        self.delete_saved_keys()
+    }
+
+    /// Delete saved keys from the system keyring and the legacy keys file.
     ///
     /// # Errors
     ///
@@ -347,7 +355,7 @@ impl Config {
             return Ok(()); // nothing to persist
         };
         let saved = SavedTokens {
-            vault: Some(self.vault_binding()?),
+            vault: Some(self.session_binding()?),
             access_token,
             refresh_token: self.refresh_token.as_ref(),
             token_expiry: self.token_expiry,
@@ -462,7 +470,7 @@ impl Config {
 
     fn restore_tokens(&mut self, saved: SavedTokens) -> Result<()> {
         anyhow::ensure!(
-            saved.vault == Some(self.vault_binding()?),
+            saved.vault == Some(self.session_binding()?),
             "Saved tokens belong to a different or older session. Please login again."
         );
         self.access_token = Some(saved.access_token);
