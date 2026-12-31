@@ -2,6 +2,22 @@ use std::env;
 use std::path::PathBuf;
 use std::process::Command;
 
+fn deployment_target(minimum: (u16, u16)) -> Result<String, Box<dyn std::error::Error>> {
+    let default = format!("{}.{}", minimum.0, minimum.1);
+    let version = match env::var("MACOSX_DEPLOYMENT_TARGET") {
+        Ok(version) => version,
+        Err(env::VarError::NotPresent) => return Ok(default),
+        Err(err) => return Err(err.into()),
+    };
+    let mut parts = version.split('.');
+    let major = parts.next().unwrap_or("0").parse::<u16>()?;
+    let minor = parts.next().unwrap_or("0").parse::<u16>()?;
+    if (major, minor) >= minimum {
+        return Ok(version);
+    }
+    Ok(default)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=src/touch_id.swift");
     println!("cargo:rerun-if-env-changed=DEVELOPER_DIR");
@@ -10,12 +26,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    // Use the Cargo target, even on an Apple Silicon runner building for Intel.
-    let target = match env::var("CARGO_CFG_TARGET_ARCH")?.as_str() {
-        "aarch64" => "arm64-apple-macosx11.0",
-        "x86_64" => "x86_64-apple-macosx10.15",
+    println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
+    let (arch, minimum) = match env::var("CARGO_CFG_TARGET_ARCH")?.as_str() {
+        "aarch64" => ("arm64", (11, 0)),
+        "x86_64" => ("x86_64", (10, 15)),
         arch => return Err(format!("Unsupported Mac architecture: {arch}").into()),
     };
+    // Rust's Intel default of 10.12 can leave the Swift runtime unresolved
+    // at launch. Link the executable for the same OS as the Swift bridge.
+    let version = deployment_target(minimum)?;
+    println!("cargo:rustc-env=MACOSX_DEPLOYMENT_TARGET={version}");
+    let target = format!("{arch}-apple-macosx{version}");
     let out = PathBuf::from(env::var_os("OUT_DIR").ok_or("Missing OUT_DIR")?);
     let status = Command::new("xcrun")
         .args([
@@ -23,7 +44,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "macosx",
             "swiftc",
             "-target",
-            target,
+            &target,
             "-O",
             "-parse-as-library",
             "-emit-library",

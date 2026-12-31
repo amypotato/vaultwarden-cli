@@ -33,6 +33,8 @@ https://github.com/haydonryan/vaultwarden-cli/releases
 
 Extract the archive and place `vaultwarden-cli` somewhere on your `PATH`.
 
+The macOS CLI requires macOS 10.15 or later on Intel and macOS 11 or later on Apple Silicon. Touch ID requires macOS 14 or later on either architecture.
+
 ### From Source
 
 Requires Rust 1.88+. On macOS, install the Xcode Command Line Tools with Swift and the macOS 14 SDK or newer. Use full Xcode when cross-compiling for Intel from Apple Silicon if your Command Line Tools lack Intel Swift compatibility libraries.
