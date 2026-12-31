@@ -410,3 +410,16 @@ fn login_never_defaults_explicit_unsupported_or_invalid_kdf_settings() -> Result
     assert!(login_iterations(&response).is_err());
     Ok(())
 }
+
+#[test]
+fn login_org_summary_reports_one_org() {
+    assert_eq!(
+        login_org_summary(1),
+        Some("Found 1 organization(s).".to_string())
+    );
+}
+
+#[test]
+fn login_org_summary_is_silent_without_orgs() {
+    assert_eq!(login_org_summary(0), None);
+}

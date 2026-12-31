@@ -1,4 +1,4 @@
-use super::{CommandOptions, login_org_summary, token_expiry_from_lifetime, unix_now};
+use super::{CommandOptions, token_expiry_from_lifetime, unix_now};
 use crate::api::ApiClient;
 use crate::config::{self, LoggedInLocked, PendingLogin, Session};
 use crate::crypto::KdfIterations;
@@ -102,6 +102,10 @@ pub async fn login(
     }
     println!("Run 'vaultwarden-cli unlock' to unlock the vault.");
     Ok(session)
+}
+
+fn login_org_summary(org_count: usize) -> Option<String> {
+    (org_count > 0).then(|| format!("Found {org_count} organization(s)."))
 }
 
 #[cfg(test)]

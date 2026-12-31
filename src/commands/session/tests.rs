@@ -370,3 +370,27 @@ fn sync_rejects_rotated_keys_without_revoking_a_replacement_login() -> Result<()
         Ok(())
     })
 }
+
+#[test]
+fn token_expiry_message_reports_hours_and_minutes() {
+    assert_eq!(
+        token_expiry_message(4_725, 1_000),
+        "Token expires in: 1h 2m"
+    );
+}
+
+#[test]
+fn token_expiry_message_reports_expired_at_equal_timestamp() {
+    assert_eq!(
+        token_expiry_message(1_000, 1_000),
+        "Token: Expired (will refresh on next request)"
+    );
+}
+
+#[test]
+fn token_expiry_message_reports_expired_before_now() {
+    assert_eq!(
+        token_expiry_message(999, 1_000),
+        "Token: Expired (will refresh on next request)"
+    );
+}

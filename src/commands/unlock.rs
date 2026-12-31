@@ -1,6 +1,6 @@
 //! Authenticate without holding a session lock. Only the final, revalidated
 //! step can write credentials or report a successful unlock.
-use super::{CommandOptions, ensure_valid_token, unlock_success_message};
+use super::{CommandOptions, ensure_valid_token};
 #[cfg(target_os = "macos")]
 use crate::config::SessionStore;
 use crate::config::{Config, KeySource, LoggedInUnlocked, PendingUnlock, Session};
@@ -247,6 +247,14 @@ fn install_vault_keys(config: &mut Config, crypto_keys: CryptoKeys) {
     }
 
     config.crypto_keys = Some(crypto_keys);
+}
+
+fn unlock_success_message(org_count: usize) -> String {
+    if org_count > 0 {
+        format!("Vault unlocked successfully! ({org_count} organization keys decrypted)")
+    } else {
+        "Vault unlocked successfully!".to_string()
+    }
 }
 
 #[cfg(test)]

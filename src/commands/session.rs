@@ -1,4 +1,4 @@
-use super::{token_expiry_message, unix_now};
+use super::unix_now;
 use crate::config::{Config, LoggedInLocked, LoggedOut, LogoutOutcome, Session, SessionStore};
 use anyhow::Result;
 
@@ -95,6 +95,17 @@ pub fn status() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn token_expiry_message(expiry: i64, now: i64) -> String {
+    if expiry > now {
+        let remaining = expiry - now;
+        let hours = remaining / 3600;
+        let minutes = (remaining % 3600) / 60;
+        format!("Token expires in: {hours}h {minutes}m")
+    } else {
+        "Token: Expired (will refresh on next request)".to_string()
+    }
 }
 
 #[cfg(test)]

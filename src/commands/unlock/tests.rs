@@ -364,3 +364,16 @@ fn explicit_password_modes_do_not_read_enrollment() -> Result<()> {
     assert!(UnlockMethod::Auto(None).resolve(&config).is_err());
     Ok(())
 }
+
+#[test]
+fn unlock_success_message_counts_org_keys() {
+    assert_eq!(
+        unlock_success_message(1),
+        "Vault unlocked successfully! (1 organization keys decrypted)"
+    );
+}
+
+#[test]
+fn unlock_success_message_without_org_keys() {
+    assert_eq!(unlock_success_message(0), "Vault unlocked successfully!");
+}
