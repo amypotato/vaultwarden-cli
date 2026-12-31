@@ -1,66 +1,44 @@
 { lib
-, system
 , fetchurl
 , stdenv
+, stdenvNoCC
 , autoPatchelfHook
 , glibc
 }:
 
-# Installs the prebuilt `vaultwarden-cli` release artifact (fast path, no
-# compilation). Artifacts are published by the GitHub release CI as
-# `vaultwarden-cli-<target>.tar.gz` for the Linux targets.
-
 let
-  # Centralized per-platform mapping: Nix system -> release artifact.
-  # `target` is the Rust release target, `hash` is the sha256 (SRI) of the
-  # published tarball for v0.5.4.
-  artifacts = {
-    x86_64-linux = {
-      target = "x86_64-unknown-linux-gnu";
-      url = "https://github.com/haydonryan/vaultwarden-cli/releases/download/v0.5.4/vaultwarden-cli-x86_64-unknown-linux-gnu.tar.gz";
-      hash = "sha256-jnuWTGh9KGSAkdpKGE9/TaK6wEpJARptfr2lM5FxHtQ=";
-    };
-    aarch64-linux = {
-      target = "aarch64-unknown-linux-gnu";
-      url = "https://github.com/haydonryan/vaultwarden-cli/releases/download/v0.5.4/vaultwarden-cli-aarch64-unknown-linux-gnu.tar.gz";
-      hash = "sha256-2bFwYLOk7UzXMzIwwI1GauSm0mJ67lMXk8XDEZHV2Nc=";
-    };
-  };
-
-  art = artifacts.${system} or (throw ''
-    vaultwarden-cli: app-bin is unsupported on system "${system}".
-    Supported systems: ${lib.concatStringsSep ", " (lib.attrNames artifacts)}.
-  '');
+  release = lib.importJSON ./release.json;
+  artifact = release.artifacts.${stdenv.hostPlatform.system};
+  homepage = "https://github.com/${release.repository}";
+  isLinux = stdenv.hostPlatform.isLinux;
 in
-stdenv.mkDerivation {
+stdenvNoCC.mkDerivation {
   pname = "vaultwarden-cli";
-  version = "0.5.4";
+  inherit (release) version;
 
   src = fetchurl {
-    url = art.url;
-    sha256 = art.hash;
+    url = "${homepage}/releases/download/v${release.version}/vaultwarden-cli-${artifact.target}.tar.gz";
+    inherit (artifact) hash;
   };
 
-  # The release tarball contains a single flat file (no top-level directory).
+  # Release archives contain a single executable at the root.
   sourceRoot = ".";
-
-  # The glibc build dynamically links glibc/libgcc (libc, libm, libgcc_s), so
-  # rewrite its interpreter and library paths for the Nix store. This is a
-  # no-op if the artifact were ever fully static.
-  nativeBuildInputs = [ autoPatchelfHook ];
-  buildInputs = [ glibc stdenv.cc.cc.lib ];
-
   installPhase = ''
     runHook preInstall
-    install -Dm755 vaultwarden-cli $out/bin/vaultwarden-cli
+    install -Dm755 vaultwarden-cli "$out/bin/vaultwarden-cli"
     runHook postInstall
   '';
 
-  meta = with lib; {
-    description = "CLI client for Vaultwarden - retrieve secrets for batch files and environment variables (prebuilt release)";
-    homepage = "https://github.com/haydonryan/vaultwarden-cli";
-    license = licenses.mit;
+  # Patch ELF dependencies on Linux. Preserve the signed Mach-O bytes on macOS.
+  nativeBuildInputs = lib.optionals isLinux [ autoPatchelfHook ];
+  buildInputs = lib.optionals isLinux [ glibc stdenv.cc.cc.lib ];
+  dontFixup = stdenv.hostPlatform.isDarwin;
+
+  meta = {
+    inherit homepage;
+    description = "CLI client for Vaultwarden (prebuilt release)";
+    license = lib.licenses.mit;
     mainProgram = "vaultwarden-cli";
-    platforms = [ "x86_64-linux" "aarch64-linux" ];
+    platforms = builtins.attrNames release.artifacts;
   };
 }

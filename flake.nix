@@ -3,37 +3,36 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    # 26.05 is the last Nixpkgs release that evaluates on Intel Macs.
+    nixpkgs-intel.url = "github:NixOS/nixpkgs/nixpkgs-26.05-darwin";
   };
 
-  outputs = { self, nixpkgs }:
+  outputs = { self, nixpkgs, nixpkgs-intel }:
     let
-      # Systems this flake supports. These are the Linux platforms for which
-      # prebuilt release artifacts are published.
-      systems = [ "x86_64-linux" "aarch64-linux" ];
-
-      # Apply a function to each supported system, keyed by system name.
-      forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f system);
-
-      # A nixpkgs instantiation per system.
-      pkgsFor = system: import nixpkgs { inherit system; };
+      inherit (nixpkgs) lib;
+      release = lib.importJSON ./nix/release.json;
+      forAllSystems = lib.genAttrs (builtins.attrNames release.artifacts);
+      pkgsFor = system:
+        if system == "x86_64-darwin" then nixpkgs-intel.legacyPackages.${system}
+        else nixpkgs.legacyPackages.${system};
+      linuxSystems = [ "x86_64-linux" "aarch64-linux" ];
     in
     {
       packages = forAllSystems (system:
         let
           pkgs = pkgsFor system;
-          # Prebuilt release artifact (fast, no compilation).
-          app-bin = pkgs.callPackage ./nix/binary.nix { inherit system; };
-          # Build the executable from source via the committed Cargo.lock.
-          app-src = pkgs.callPackage ./nix/source.nix { src = self; };
+          app-bin = pkgs.callPackage ./nix/binary.nix { };
         in
         {
-          inherit app-bin app-src;
+          inherit app-bin;
           default = app-bin;
+        } // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          app-src = pkgs.callPackage ./nix/source.nix { src = self; };
         });
 
-      devShells = forAllSystems (system:
+      devShells = lib.genAttrs linuxSystems (system:
         let
-          pkgs = pkgsFor system;
+          pkgs = nixpkgs.legacyPackages.${system};
         in
         {
           # Focused shell for hacking on the CLI: Rust toolchain plus the
