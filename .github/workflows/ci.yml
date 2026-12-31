@@ -104,6 +104,32 @@ jobs:
         if: runner.os == 'macOS'
         run: ./scripts/test-macos-binary.sh "${{ matrix.target }}" "target/${{ matrix.target }}/debug/vaultwarden-cli"
 
+  nix:
+    name: Nix (${{ matrix.os }})
+    permissions:
+      contents: read
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-26-intel]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - name: Check release pin generation
+        if: matrix.os == 'ubuntu-latest'
+        run: ./scripts/test-nix-release.sh
+      - name: Check native flake outputs and launch the pinned release
+        run: |
+          nix flake check --no-build --no-update-lock-file
+          nix run --no-update-lock-file . -- unlock --help
+      - name: Build this checkout in the development shell
+        run: |
+          nix develop --no-update-lock-file -c cargo build --locked
+          ./target/debug/vaultwarden-cli unlock --help
+
   coverage:
     name: Coverage (Tarpaulin)
     runs-on: ubuntu-latest
@@ -215,7 +241,7 @@ jobs:
   merge-ready:
     name: Merge Ready
     runs-on: ubuntu-latest
-    needs: [check, test, build, Lint, Security]
+    needs: [check, test, build, Lint, Security, nix]
     if: github.event_name == 'pull_request'
     steps:
       - name: Confirm required CI jobs passed
@@ -224,7 +250,7 @@ jobs:
   detect-release-tag:
     name: Detect Release Tag
     runs-on: ubuntu-latest
-    needs: [check, test, build, Lint, Security]
+    needs: [check, test, build, Lint, Security, nix]
     if: github.event_name == 'push'
     outputs:
       tag: ${{ steps.detect.outputs.tag }}
