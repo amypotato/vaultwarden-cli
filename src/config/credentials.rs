@@ -304,9 +304,18 @@ impl Config {
     // old enrollment if the session can't be stored, including first use.
     #[cfg(target_os = "macos")]
     pub(crate) fn save_enrollment_and_keys(&self, record: &[u8]) -> Result<()> {
+        self.replace_enrollment(record, || self.save_keys_to_keyring())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn replace_enrollment(
+        &self,
+        record: &[u8],
+        persist_session: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         let previous = self.touch_id_record()?;
         self.save_touch_id(record)?;
-        if let Err(error) = self.save_keys_to_keyring() {
+        if let Err(error) = persist_session() {
             let rollback =
                 previous.map_or_else(|| self.delete_touch_id(), |old| self.save_touch_id(&old));
             if let Err(rollback_error) = rollback {

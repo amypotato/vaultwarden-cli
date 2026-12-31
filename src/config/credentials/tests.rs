@@ -469,3 +469,33 @@ fn oversized_credentials_never_fall_back_to_files() -> Result<()> {
     assert!(!config.keys_file_path()?.exists());
     Ok(())
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn failed_enrollment_rollback_reports_recovery_and_original_error() -> Result<()> {
+    let _mock = MockKeyring::install()?;
+    let config = Config {
+        client_id: Some("rollback-fixture".into()),
+        ..Config::default()
+    };
+    for previous in [None, Some(b"old".as_slice())] {
+        if let Some(record) = previous {
+            config.save_touch_id(record)?;
+        }
+        let error = config
+            .replace_enrollment(b"new", || {
+                fail_next_keyring_call(&config.touch_id_entry()?)?;
+                anyhow::bail!("session write failed")
+            })
+            .err()
+            .context("rollback failure was ignored")?;
+        assert!(error.to_string().contains("unlock --disable-touch-id"));
+        assert_eq!(error.root_cause().to_string(), "session write failed");
+        assert_eq!(
+            config.touch_id_record()?.as_deref(),
+            Some(b"new".as_slice())
+        );
+        config.delete_touch_id()?;
+    }
+    Ok(())
+}
