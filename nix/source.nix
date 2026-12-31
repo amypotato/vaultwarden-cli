@@ -10,7 +10,7 @@
 # repository); the single crate's Cargo files are consumed.
 rustPlatform.buildRustPackage {
   pname = "vaultwarden-cli";
-  version = "0.5.4";
+  version = (lib.importTOML ../Cargo.toml).package.version;
 
   inherit src;
 
@@ -32,7 +32,7 @@ rustPlatform.buildRustPackage {
 
   meta = with lib; {
     description = "CLI client for Vaultwarden - retrieve secrets for batch files and environment variables";
-    homepage = "https://github.com/haydonryan/vaultwarden-cli";
+    homepage = "https://github.com/amypotato/vaultwarden-cli";
     license = licenses.mit;
     mainProgram = "vaultwarden-cli";
     platforms = [ "x86_64-linux" "aarch64-linux" ];
