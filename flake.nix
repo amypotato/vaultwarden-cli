@@ -36,7 +36,7 @@
           mkShell = if pkgs.stdenv.hostPlatform.isDarwin then pkgs.mkShellNoCC else pkgs.mkShell;
         in
         {
-          default = mkShell {
+          default = mkShell ({
             packages = with pkgs; [
               cargo
               clippy
@@ -47,7 +47,11 @@
               dbus
               openssl
             ];
-          };
+          } // lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
+            # Stripping proc-macro dylibs can misalign Mach-O LINKEDIT data.
+            # Keep the CLI's release profile unchanged.
+            CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP = "none";
+          });
         });
     };
 }

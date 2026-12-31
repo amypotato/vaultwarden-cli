@@ -127,8 +127,8 @@ jobs:
           nix run --no-update-lock-file . -- unlock --help
       - name: Build this checkout in the development shell
         run: |
-          nix develop --no-update-lock-file -c cargo build --locked
-          ./target/debug/vaultwarden-cli unlock --help
+          nix develop --no-update-lock-file -c cargo build --locked --release
+          ./target/release/vaultwarden-cli unlock --help
 
   coverage:
     name: Coverage (Tarpaulin)
