@@ -25,15 +25,14 @@ Additionally, this uses the system certificate store for TLS verification, not a
 
 ### From GitHub Releases
 
-Download the latest prebuilt binary for your OS/arch from:
+Download the archive for your operating system and processor from [GitHub Releases](https://github.com/amypotato/vaultwarden-cli/releases). Extract it and place `vaultwarden-cli` somewhere on your `PATH`.
 
-```
-https://github.com/haydonryan/vaultwarden-cli/releases
-```
+| Mac processor | Release archive | Minimum macOS |
+|---|---|---|
+| Apple Silicon | `vaultwarden-cli-aarch64-apple-darwin.tar.gz` | 11 |
+| Intel | `vaultwarden-cli-x86_64-apple-darwin.tar.gz` | 10.15 |
 
-Extract the archive and place `vaultwarden-cli` somewhere on your `PATH`.
-
-The macOS CLI requires macOS 10.15 or later on Intel and macOS 11 or later on Apple Silicon. Touch ID requires macOS 14 or later on either architecture.
+[Touch ID](#touch-id-on-macos) requires macOS 14 or later on either architecture.
 
 ### From Source
 
@@ -175,9 +174,13 @@ vaultwarden-cli unlock --password-prompt
 vaultwarden-cli unlock --disable-touch-id
 ```
 
-A password supplied with `--password` or `VAULTWARDEN_PASSWORD` takes precedence for plain `unlock` and can be used for enrollment. The explicit `--touch-id` and `--password-prompt` modes ignore stored environment passwords. Without a supplied password, a noninteractive `unlock` refuses to open a Touch ID prompt automatically. Cancellation or failure stops the command. After changing fingerprints, use `--password-prompt` to recover or `--enable-touch-id` to replace your enrollment.
+A password supplied with `--password` or `VAULTWARDEN_PASSWORD` takes precedence for plain `unlock` and can be used for enrollment. The explicit `--touch-id` and `--password-prompt` modes ignore stored environment passwords. Without a supplied password, a noninteractive `unlock` refuses to open a Touch ID prompt automatically. Cancellation or failure stops the command.
 
-Touch ID protects the **unlock** step. Once unlocked, subsequent commands use the normal saved session until you run `lock` or `logout`. There is no automatic timeout. Run `lock` before leaving your Mac unattended. A new login to the same vault preserves the enrollment. Logout removes both the active keys and the enrollment.
+If Touch ID is locked out, unlock your Mac with your Mac login password, then retry. You can also run `vaultwarden-cli unlock --password-prompt` to use your vault master password. After changing fingerprints, run `vaultwarden-cli unlock --enable-touch-id` to replace your enrollment.
+
+Touch ID protects the **unlock** step. Once unlocked, subsequent commands use the normal saved session until you run `lock` or `logout`. There is no automatic timeout. Run `lock` before leaving your Mac unattended.
+
+Logging in again to the same vault preserves your Touch ID enrollment. Switching accounts or servers removes the previous enrollment. Running `logout` removes both the active keys and the enrollment.
 
 The login Keychain stores the encrypted enrollment separately from the active session. Apple's CryptoKit uses HPKE with P-256, SHA-256 and AES-GCM to encrypt the user vault key for a device-bound Secure Enclave key. The private key operation requires the current fingerprint set. The enrollment is bound to the server, account and encrypted vault key. Neither enrollment nor biometric unlock writes a plaintext key file, even when the legacy file fallback is enabled. The master password is never saved.
 
@@ -369,11 +372,11 @@ If you run in a headless/minimal environment without Secret Service, `vaultwarde
 
 - Master password is never stored.
 - Client secrets and unlocked vault keys are stored in the system keyring when available.
-- If the keyring is unavailable, unlocked vault keys are not persisted by default; unlock state is memory-only for that process.
+- By default, `unlock` fails if the system keyring cannot save the vault keys. Touch ID enrollment and unlock always require a working login Keychain.
 - The legacy plaintext `keys.json` fallback is disabled by default. Set `VAULTWARDEN_ALLOW_INSECURE_KEY_FILE=true` only when you intentionally accept owner-only but unencrypted key storage for an isolated compatibility/test environment.
 - Token storage can fall back to `tokens.json` when the keyring is unavailable. If a record exceeds the keyring size limit, the command fails without writing the oversized record to a file.
 - Decryption keys can be cleared at any time with `lock`
-- All cryptographic operations use well-audited Rust crates
+- The CLI uses Rust crates for vault decryption. On macOS, Touch ID uses Apple's CryptoKit and Secure Enclave to protect the vault key.
 
 ## Building
 
