@@ -15,7 +15,6 @@
       pkgsFor = system:
         if system == "x86_64-darwin" then nixpkgs-intel.legacyPackages.${system}
         else nixpkgs.legacyPackages.${system};
-      linuxSystems = [ "x86_64-linux" "aarch64-linux" ];
     in
     {
       packages = forAllSystems (system:
@@ -30,20 +29,20 @@
           app-src = pkgs.callPackage ./nix/source.nix { src = self; };
         });
 
-      devShells = lib.genAttrs linuxSystems (system:
+      devShells = forAllSystems (system:
         let
-          pkgs = nixpkgs.legacyPackages.${system};
+          pkgs = pkgsFor system;
+          # Keep Apple's compiler, Swift and SDK together for the Touch ID bridge.
+          mkShell = if pkgs.stdenv.hostPlatform.isDarwin then pkgs.mkShellNoCC else pkgs.mkShell;
         in
         {
-          # Focused shell for hacking on the CLI: Rust toolchain plus the
-          # native libraries the crate links against (dbus, openssl) so
-          # `cargo build` works out of the box.
-          default = pkgs.mkShell {
+          default = mkShell {
             packages = with pkgs; [
               cargo
               clippy
               rustc
               rustfmt
+            ] ++ lib.optionals stdenv.hostPlatform.isLinux [
               pkg-config
               dbus
               openssl
