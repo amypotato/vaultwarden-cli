@@ -1,5 +1,9 @@
 # vaultwarden-cli
 
+> [!NOTE]
+> I'm using this fork to experiment with Touch ID support on macOS. My goal is to contribute these changes back to [haydonryan/vaultwarden-cli](https://github.com/haydonryan/vaultwarden-cli).
+> I'll stop publishing releases from this fork once the upstream project merges the changes.
+
 A Rust command-line client for [Vaultwarden](https://github.com/dani-garcia/vaultwarden) (Bitwarden-compatible server). Retrieve secrets from your vault for use in shell scripts, environment variables, and automation workflows.
 
 ## Why Rust?
