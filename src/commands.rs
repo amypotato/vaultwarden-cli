@@ -204,6 +204,27 @@ struct SyncContext {
 }
 
 impl SyncContext {
+    // A direct response may omit the re-prompt flag. Require a matching
+    // synced item and honor protection reported by either endpoint.
+    async fn lookup_id(&self, item: &str) -> Result<Option<Cipher>> {
+        let mut cipher = match self.api.cipher_by_id(&self.access_token, item).await {
+            Ok(cipher) => cipher,
+            Err(err) if err.is::<serde_json::Error>() => return Err(err),
+            Err(_) => return Ok(None),
+        };
+        anyhow::ensure!(cipher.id == item, "Cipher response has an unexpected ID");
+        let synced = self
+            .sync_response
+            .ciphers
+            .iter()
+            .find(|c| c.id == cipher.id)
+            .context("Requested item is missing from vault sync")?;
+        if synced.reprompt == Reprompt::MasterPassword {
+            cipher.reprompt = Reprompt::MasterPassword;
+        }
+        Ok(Some(cipher))
+    }
+
     // The filtered endpoint can return a subset of the fields from sync.
     // Preserve a re-prompt requirement reported by either response.
     async fn filtered(
@@ -599,16 +620,6 @@ fn find_cipher_by_name_or_id<'a>(
         [cipher] => Ok(cipher),
         [] => anyhow::bail!("Item '{name_or_id}' not found"),
         matches => anyhow::bail!("{}", ambiguous_item_name_message(name_or_id, matches.len())),
-    }
-}
-
-// The CLI probes the ID endpoint before searching by name. A malformed
-// item or a failed verification must never trigger the name lookup.
-async fn lookup_id(ctx: &ApiContext, item: &str) -> Result<Option<Cipher>> {
-    match ctx.api.cipher_by_id(&ctx.access_token, item).await {
-        Ok(cipher) => Ok(Some(cipher)),
-        Err(err) if err.is::<serde_json::Error>() => Err(err),
-        Err(_) => Ok(None),
     }
 }
 
@@ -1233,14 +1244,14 @@ pub async fn get(
     collection_filter: Option<String>,
     opts: &CommandOptions,
 ) -> Result<()> {
-    if org_filter.is_none() && collection_filter.is_none() {
-        let api_ctx = load_api_context(opts.allow_insecure_http).await?;
-        if let Some(cipher) = lookup_id(&api_ctx, item).await? {
-            return print_selected(&cipher, &api_ctx.config, format, opts).await;
-        }
+    let ctx = load_sync_context(opts.allow_insecure_http).await?;
+    if org_filter.is_none()
+        && collection_filter.is_none()
+        && let Some(cipher) = ctx.lookup_id(item).await?
+    {
+        return print_selected(&cipher, &ctx.config, format, opts).await;
     }
 
-    let ctx = load_sync_context(opts.allow_insecure_http).await?;
     let (org_id_filter, collection_id_filter) = resolve_org_and_collection_filters(
         &ctx.sync_response,
         &ctx.config,
@@ -1923,30 +1934,26 @@ pub async fn run_with_secrets(options: RunOptions<'_>) -> Result<CommandOutcome>
     } else {
         RunOutputMode::Inject
     };
-    if !search_by_uri
+    let unfiltered = !search_by_uri
         && org_filter.is_none()
         && folder_filter.is_none()
-        && collection_filter.is_none()
-    {
-        if requested_items.is_empty() {
-            anyhow::bail!(
-                "At least one of --name, --org, --folder, or --collection must be specified."
-            );
-        }
-        // Resolve batches against one sync snapshot. Never retry a rejected
-        // item through the name/URI selection path.
-        if let [item] = requested_items {
-            let ctx = load_api_context(opts.allow_insecure_http).await?;
-            if let Some(cipher) = lookup_id(&ctx, item).await? {
-                let output =
-                    decrypt_selected(&cipher, &ctx.config, CipherDecryptionProfile::run_env())
-                        .await?;
-                return run_with_decrypted_outputs(vec![output], output_mode, command);
-            }
-        }
+        && collection_filter.is_none();
+    if unfiltered && requested_items.is_empty() {
+        anyhow::bail!(
+            "At least one of --name, --org, --folder, or --collection must be specified."
+        );
     }
 
     let ctx = load_sync_context(opts.allow_insecure_http).await?;
+    if unfiltered
+        && let [item] = requested_items
+        && let Some(cipher) = ctx.lookup_id(item).await?
+    {
+        let output =
+            decrypt_selected(&cipher, &ctx.config, CipherDecryptionProfile::run_env()).await?;
+        return run_with_decrypted_outputs(vec![output], output_mode, command);
+    }
+
     let (org_id_filter, collection_id_filter) = resolve_org_and_collection_filters(
         &ctx.sync_response,
         &ctx.config,
@@ -3998,7 +4005,7 @@ mod tests {
             Mock::given(method("GET"))
                 .and(path("/api/sync"))
                 .respond_with(ResponseTemplate::new(200).set_body_json(&sync_response))
-                .expect(0)
+                .expect(1)
                 .mount(&mock_server)
                 .await;
             save_unlocked_test_config(&mock_server)?;
@@ -5185,7 +5192,7 @@ mod tests {
             Mock::given(method("GET"))
                 .and(path("/api/sync"))
                 .respond_with(ResponseTemplate::new(200).set_body_json(&sync_response))
-                .expect(0)
+                .expect(1)
                 .mount(&mock_server)
                 .await;
 
@@ -5237,6 +5244,12 @@ mod tests {
                 }
             });
 
+            Mock::given(method("GET"))
+                .and(path("/api/sync"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(&sync_response))
+                .expect(1)
+                .mount(&mock_server)
+                .await;
             Mock::given(method("GET"))
                 .and(path("/api/ciphers/cipher-1"))
                 .respond_with(

@@ -33,8 +33,8 @@ async fn fixture() -> anyhow::Result<(TestContext, MockServer)> {
     let server = MockServer::start().await;
     let keys = test_crypto_keys();
     let encrypt = |value| encrypt_string_for_test(value, &keys);
-    let mut protected = json!({
-        "id":"protected-id", "type":1, "reprompt":1, "name":encrypt("Protected"),
+    let direct = json!({
+        "id":"protected-id", "type":1, "name":encrypt("Protected"),
         "login":{
             "username":encrypt("hidden-username"),
             "password":encrypt("hidden-value"),
@@ -47,6 +47,11 @@ async fn fixture() -> anyhow::Result<(TestContext, MockServer)> {
         "id":"ordinary-id", "type":1, "name":encrypt("Ordinary"),
         "login":{"password":encrypt("ordinary-value")}
     });
+    // Either endpoint can be the only one reporting a re-prompt.
+    let mut protected = direct.clone();
+    protected["reprompt"] = json!(1);
+    let mut direct_only = public.clone();
+    direct_only["reprompt"] = json!(1);
     let sync = json!({
         "ciphers":[public, protected],
         "folders":[{"id":"folder-1","name":encrypt("Folder")}],
@@ -55,12 +60,11 @@ async fn fixture() -> anyhow::Result<(TestContext, MockServer)> {
     });
     let mut malformed = protected.clone();
     malformed["reprompt"] = json!(2);
-    // Filtered results may omit the flag even when sync requires it.
-    let direct = protected.clone();
     protected["reprompt"] = json!(0);
     for (route, response) in [
         ("/api/sync", sync),
         ("/api/ciphers/protected-id", direct),
+        ("/api/ciphers/ordinary-id", direct_only),
         ("/api/ciphers/Ordinary", malformed),
         ("/api/ciphers", json!({"data":[protected]})),
     ] {
@@ -80,10 +84,35 @@ async fn fixture() -> anyhow::Result<(TestContext, MockServer)> {
 }
 
 #[tokio::test]
+async fn direct_lookup_requires_a_matching_synced_item() -> anyhow::Result<()> {
+    let (ctx, server) = fixture().await?;
+    for (requested, returned, error) in [
+        ("wrong-id", "ordinary-id", "unexpected ID"),
+        ("missing-id", "missing-id", "missing from vault sync"),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/api/ciphers/{requested}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": returned, "type": 1
+            })))
+            .mount(&server)
+            .await;
+        ctx.binary()
+            .args(["--allow-insecure-http", "get", requested, "-p"])
+            .assert()
+            .failure()
+            .stdout(predicate::str::is_empty())
+            .stderr(predicate::str::contains(error));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn noninteractive_access_fails_before_output_or_execution() -> anyhow::Result<()> {
     let (ctx, _server) = fixture().await?;
     for args in [
         &["get", "protected-id", "-p"][..],
+        &["get", "ordinary-id", "-p"],
         &["get", "Protected", "--format", "env"],
         &["get", "Protected", "--collection", "collection-1"],
         &["get-uri", "private.example", "-u"],
@@ -92,6 +121,7 @@ async fn noninteractive_access_fails_before_output_or_execution() -> anyhow::Res
         &["list", "--json"],
         &["list", "--json", "--type", "login"],
         &["run", "--name", "protected-id", "--", "must-not-run"],
+        &["run", "--name", "ordinary-id", "--", "must-not-run"],
         &[
             "run",
             "--name",
