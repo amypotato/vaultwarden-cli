@@ -1,22 +1,22 @@
 {
-  "repository": "haydonryan/vaultwarden-cli",
-  "version": "0.5.4",
+  "repository": "amypotato/vaultwarden-cli",
+  "version": "0.6.0",
   "artifacts": {
     "aarch64-darwin": {
       "target": "aarch64-apple-darwin",
-      "hash": "sha256-McQPP2bOGzhtUhA40RGbNN9+KFhZjgEy3VlTh4N7qVs="
+      "hash": "sha256-K06Zwh9wQaIJFd8aQ34qQdQOTGMqhrTbSKvBAoAzZqQ="
     },
     "aarch64-linux": {
       "target": "aarch64-unknown-linux-gnu",
-      "hash": "sha256-2bFwYLOk7UzXMzIwwI1GauSm0mJ67lMXk8XDEZHV2Nc="
+      "hash": "sha256-KZnR5pQeXmePcjyvqWct9SR6ZrkMIl5+9wkX8Am9c9U="
     },
     "x86_64-darwin": {
       "target": "x86_64-apple-darwin",
-      "hash": "sha256-87ZCq/Xd7FN24ttxwLThmw8XgWTDOspDhUNCY8TqdTE="
+      "hash": "sha256-XY/5/x0yyIclfyC9azu/WSbYz4jZ/JuTZ8NeLKIiKTg="
     },
     "x86_64-linux": {
       "target": "x86_64-unknown-linux-gnu",
-      "hash": "sha256-jnuWTGh9KGSAkdpKGE9/TaK6wEpJARptfr2lM5FxHtQ="
+      "hash": "sha256-ds//8OY1DwfeQKPP1U/P3Ysbn4+qZtLvLoVqBZoln0A="
     }
   }
 }
