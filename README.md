@@ -91,9 +91,18 @@ nix develop -c cargo build --locked --release
 
 On macOS, the development shell supplies Rust and uses the installed Xcode
 or Command Line Tools for Swift and linking. Development builds use the
-deployment target set by Nixpkgs. Intel Macs use a separate Nixpkgs 26.05 pin
-because newer releases dropped Intel Mac support. Linux also provides
+deployment target set by Nixpkgs. Linux also provides
 `nix build .#app-src` for a sandboxed source build.
+
+On Intel Macs, use Nix 2.35.6 and the following development command. It
+selects the locked Nixpkgs 26.05 input for Bash as well as the build tools.
+Otherwise Nix can fall back to macOS's Bash 3.2, which cannot parse the
+generated shell script.
+
+```bash
+nix develop --inputs-from . --override-input nixpkgs nixpkgs-intel \
+  -c cargo build --locked --release
+```
 
 To include the pinned CLI in another project's shell, add the flake input and
 select its package for your system. This example targets Apple Silicon.
