@@ -136,6 +136,18 @@ session active.
 
 ## Development
 
+### Publishing a release
+
+Update the package version in `Cargo.toml` and `Cargo.lock` and land the commit
+on the default branch. Tag that commit with the matching `vMAJOR.MINOR.PATCH`
+version and push the tag. A tag push starts its own CI run, so later pushes to
+`main` won't cancel the release.
+
+Once the required checks pass, GitHub Actions builds the seven release archives
+with the locked dependencies and publishes them with checksums and SBOMs.
+To retry a failed release, open the original tag run in **Actions** and choose
+**Re-run failed jobs** or **Re-run all jobs**. A manual branch run won't publish.
+
 ### Nix release updates
 
 The release workflow computes all four SHA-256 pins from the staged archives.

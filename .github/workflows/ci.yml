@@ -4,12 +4,13 @@ on:
   workflow_dispatch:
   push:
     branches: [main, master]
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
   pull_request:
     branches: [main, master]
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 env:
   RUST_BACKTRACE: 1
@@ -29,7 +30,16 @@ jobs:
       - name: Install native dependencies
         run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo check
+      - name: Check release tag against Cargo.toml
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 |
+            jq -er '.packages[] | select(.name == "vaultwarden-cli") | .version')
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Release tag must match Cargo.toml (expected v$version)"
+            exit 1
+          fi
+      - run: cargo check --locked
 
   test:
     name: Test
@@ -257,33 +267,11 @@ jobs:
       - name: Confirm required CI jobs passed
         run: echo "Required CI jobs passed."
 
-  detect-release-tag:
-    name: Detect Release Tag
-    runs-on: ubuntu-latest
-    needs: [check, test, build, Lint, Security, nix]
-    if: github.event_name == 'push'
-    outputs:
-      tag: ${{ steps.detect.outputs.tag }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-      - name: Fetch tags
-        run: git fetch --force --tags
-      - name: Detect release tag
-        id: detect
-        run: |
-          tag=$(git tag --points-at "${GITHUB_SHA}" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n1 || true)
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-
   release:
     name: Release
-    needs: [detect-release-tag]
-    if: needs.detect-release-tag.outputs.tag != ''
+    needs: [check, test, build, Lint, Security, nix]
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
     permissions:
       contents: write
       pull-requests: write
     uses: ./.github/workflows/release.yml
-    with:
-      release_tag: ${{ needs.detect-release-tag.outputs.tag }}
-      release_sha: ${{ github.sha }}

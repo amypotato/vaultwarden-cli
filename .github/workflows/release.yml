@@ -2,18 +2,9 @@ name: Release
 
 on:
   workflow_call:
-    inputs:
-      release_tag:
-        description: Release tag to publish
-        required: true
-        type: string
-      release_sha:
-        description: Commit SHA to build and release
-        required: true
-        type: string
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   RUST_BACKTRACE: 1
@@ -55,12 +46,16 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.release_sha }}
+          ref: ${{ github.sha }}
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+
+      # rust-toolchain.toml can select a different toolchain than stable.
+      - name: Install target std
+        run: rustup target add ${{ matrix.target }}
 
       - name: Install native dependencies
         if: runner.os == 'Linux' && !matrix.cross
@@ -70,7 +65,7 @@ jobs:
         shell: bash
         run: |
           BINARY_NAME="$(
-            cargo metadata --no-deps --format-version 1 \
+            cargo metadata --locked --no-deps --format-version 1 \
               | python -c 'import json, sys; data = json.load(sys.stdin); pkg = next(p for p in data["packages"] if p["manifest_path"].endswith("Cargo.toml")); bins = [t["name"] for t in pkg["targets"] if "bin" in t["kind"]]; print(bins[0])'
           )"
           echo "BINARY_NAME=$BINARY_NAME" >> "$GITHUB_ENV"
@@ -92,11 +87,11 @@ jobs:
 
       - name: Build (cross)
         if: matrix.cross
-        run: cross build --release --target ${{ matrix.target }}
+        run: cross build --locked --release --target ${{ matrix.target }}
 
       - name: Build (native)
         if: ${{ !matrix.cross }}
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --locked --release --target ${{ matrix.target }}
 
       - name: Smoke-test macOS binary
         if: runner.os == 'macOS'
@@ -123,6 +118,7 @@ jobs:
         with:
           name: ${{ env.BINARY_NAME }}-${{ matrix.target }}
           path: dist/${{ env.BINARY_NAME }}-${{ matrix.target }}.${{ matrix.archive }}
+          if-no-files-found: error
           retention-days: 7
 
   SBOM:
@@ -131,7 +127,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.release_sha }}
+          ref: ${{ github.sha }}
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -165,7 +161,21 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.release_sha }}
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+
+      - name: Verify the tag still points to a commit on the default branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [[ "$(git rev-parse --verify "${GITHUB_REF}^{commit}")" != "$(git rev-parse HEAD)" ]]; then
+            echo "::error::Release tag was removed or moved after CI started"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor HEAD "refs/remotes/origin/$DEFAULT_BRANCH"; then
+            echo "::error::Release commit must be on $DEFAULT_BRANCH"
+            exit 1
+          fi
 
       - name: Download all artifacts
         uses: actions/download-artifact@v8
@@ -187,15 +197,26 @@ jobs:
           cat SHA256SUMS.txt
 
       - name: Prepare Nix pins from the same archives
+        run: ./scripts/update-nix-release.py "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" release
+
+      - name: Prevent a moved tag from overwriting a published release
+        if: github.event.created == false
         env:
-          RELEASE_TAG: ${{ inputs.release_tag }}
-        run: ./scripts/update-nix-release.py "$GITHUB_REPOSITORY" "$RELEASE_TAG" release
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          status=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+            --header "Authorization: Bearer $GH_TOKEN" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME")
+          if [[ "$status" != 404 ]]; then
+            echo "::error::Cannot confirm that $GITHUB_REF_NAME is unpublished (HTTP $status)"
+            exit 1
+          fi
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: ${{ inputs.release_tag }}
-          target_commitish: ${{ inputs.release_sha }}
+          tag_name: ${{ github.ref_name }}
+          target_commitish: ${{ github.sha }}
           files: |
             release/*
           fail_on_unmatched_files: true
@@ -204,10 +225,10 @@ jobs:
         uses: peter-evans/create-pull-request@v8
         with:
           base: ${{ github.event.repository.default_branch }}
-          branch: nix/release-${{ inputs.release_tag }}
+          branch: nix/release-${{ github.ref_name }}
           add-paths: nix/release.json
-          commit-message: "build(nix): pin release ${{ inputs.release_tag }}"
-          title: "build(nix): pin release ${{ inputs.release_tag }}"
+          commit-message: "build(nix): pin release ${{ github.ref_name }}"
+          title: "build(nix): pin release ${{ github.ref_name }}"
           body: |
-            Update the Linux and macOS binaries to [${{ inputs.release_tag }}](${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ inputs.release_tag }}).
+            Update the Linux and macOS binaries to [${{ github.ref_name }}](${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ github.ref_name }}).
             The hashes were computed from the archives staged for this release.
