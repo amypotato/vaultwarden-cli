@@ -143,6 +143,24 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: macos-ci-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: macos-ci-${{ runner.arch }}-
+
+      # Nix selects its distribution using uname in sh. Run it in the native
+      # runner environment before CodeQL sets up Swift build tracing.
+      - name: Check the Nix installer platform
+        run: |
+          platform=$(sh -c 'echo "$(uname -s).$(uname -m)"')
+          echo "Nix installer platform: $platform (runner: $RUNNER_ARCH)"
+          [[ "$platform" == Darwin.arm64 || "$platform" == Darwin.aarch64 ]]
+      - uses: cachix/install-nix-action@v32
+      - run: ./scripts/check-nix.sh
+
       - uses: github/codeql-action/init@v4
         with:
           languages: swift
@@ -164,13 +182,6 @@ jobs:
           category: /language:swift
 
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: macos-ci-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: macos-ci-${{ runner.arch }}-
       - name: Test on stable
         run: cargo +stable test --locked --workspace --all-features
       - name: Build and launch the native binary
@@ -187,9 +198,6 @@ jobs:
         run: |
           rustup toolchain install beta --profile minimal
           cargo +beta test --locked --workspace --all-features
-
-      - uses: cachix/install-nix-action@v32
-      - run: ./scripts/check-nix.sh
 
   intel:
     name: macOS (native Intel)
