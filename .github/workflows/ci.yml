@@ -2,6 +2,8 @@ name: CI
 
 on:
   workflow_dispatch:
+  schedule:
+    - cron: "23 4 * * 3"
   push:
     branches: [main, master]
   pull_request:
@@ -18,7 +20,6 @@ env:
 
 permissions:
   contents: read
-  pull-requests: write
 
 jobs:
   check:
@@ -36,12 +37,11 @@ jobs:
     name: Test
     strategy:
       matrix:
-        os: ["ubuntu-latest", "macos-latest"]
         rust: ["stable", "beta"]
-        include:
-          - os: ubuntu-latest
-            rust: "stable"
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
+    env:
+      # Override rust-toolchain.toml for both matrix entries.
+      RUSTUP_TOOLCHAIN: ${{ matrix.rust }}
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v7
@@ -50,7 +50,6 @@ jobs:
         with:
           toolchain: ${{ matrix.rust }}
       - name: Install native dependencies
-        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
       - name: Print Cargo Version
         run: cargo -V
@@ -76,10 +75,6 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-latest
             cross: true
-          - target: x86_64-apple-darwin
-            os: macos-26-intel
-          - target: aarch64-apple-darwin
-            os: macos-latest
           - target: x86_64-pc-windows-msvc
             os: windows-latest
           - target: aarch64-pc-windows-msvc
@@ -101,9 +96,87 @@ jobs:
       - name: Build (native)
         if: ${{ !matrix.cross }}
         run: cargo build --target ${{ matrix.target }}
-      - name: Smoke-test macOS binary
-        if: runner.os == 'macOS'
-        run: ./scripts/test-macos-binary.sh "${{ matrix.target }}" "target/${{ matrix.target }}/debug/vaultwarden-cli"
+
+  macos:
+    name: macOS (Apple Silicon)
+    runs-on: macos-26
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: swift
+          build-mode: manual
+
+      # Cargo's build.rs compiles the bridge directly, so there is no Xcode
+      # project or Swift package for CodeQL's autobuilder to discover.
+      - name: Compile the Touch ID bridge
+        env:
+          # CodeQL supports Swift through 6.3. The Swift 6.4 SDK fails to resolve CryptoKit.
+          DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
+        run: |
+          xcrun --sdk macosx swiftc -target arm64-apple-macosx11.0 \
+            -O -parse-as-library -emit-library -static src/touch_id.swift \
+            -o "$RUNNER_TEMP/libtouch_id.a"
+
+      - uses: github/codeql-action/analyze@v4
+        with:
+          category: /language:swift
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: macos-ci-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: macos-ci-${{ runner.arch }}-
+      - name: Test on stable
+        run: cargo +stable test --locked --workspace --all-features
+      - name: Build and launch the native binary
+        run: |
+          cargo build --locked
+          ./scripts/test-macos-binary.sh aarch64-apple-darwin target/debug/vaultwarden-cli
+      - name: Cross-compile and inspect the Intel binary
+        run: |
+          rustup target add x86_64-apple-darwin
+          cargo build --locked --target x86_64-apple-darwin
+          ./scripts/test-macos-binary.sh x86_64-apple-darwin target/x86_64-apple-darwin/debug/vaultwarden-cli --inspect-only
+      - name: Test on beta
+        if: github.event_name == 'schedule'
+        run: |
+          rustup toolchain install beta --profile minimal
+          cargo +beta test --locked --workspace --all-features
+
+      - uses: cachix/install-nix-action@v32
+      - run: ./scripts/check-nix.sh
+
+  intel:
+    name: macOS (native Intel)
+    if: github.event_name == 'schedule'
+    runs-on: macos-26-intel
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test, build and launch on Intel
+        run: |
+          cargo test --locked --workspace --all-features
+          cargo build --locked
+          ./scripts/test-macos-binary.sh x86_64-apple-darwin target/debug/vaultwarden-cli
+      # Nix 2.36 stopped shipping x86_64-darwin installers.
+      - uses: cachix/install-nix-action@v32
+        with:
+          install_url: https://releases.nixos.org/nix/nix-2.35.6/install
+          install_sha256: 6f7bf206efb54cd4941fb274930dbc74fdfc16fcb06757ef261c8d7d69cfd60e
+      # Nix also resolves bashInteractive through the input named nixpkgs.
+      - run: ./scripts/check-nix.sh --inputs-from . --override-input nixpkgs nixpkgs-intel
 
   nix:
     name: Nix (${{ matrix.os }})
@@ -113,36 +186,22 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-26-intel]
-        include:
-          # Nix 2.36 stopped shipping x86_64-darwin installers.
-          - os: macos-26-intel
-            install_url: https://releases.nixos.org/nix/nix-2.35.6/install
-            install_sha256: 6f7bf206efb54cd4941fb274930dbc74fdfc16fcb06757ef261c8d7d69cfd60e
-            # Nix also resolves bashInteractive through the input named nixpkgs.
-            develop_args: --inputs-from . --override-input nixpkgs nixpkgs-intel
+        os: [ubuntu-latest, ubuntu-24.04-arm]
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: cachix/install-nix-action@v32
-        with:
-          install_url: ${{ matrix.install_url }}
-          install_sha256: ${{ matrix.install_sha256 }}
       - name: Check release pin generation
         if: matrix.os == 'ubuntu-latest'
         run: ./scripts/test-nix-release.sh
-      - name: Check native flake outputs and launch the pinned release
-        run: |
-          nix flake check --no-build --no-update-lock-file
-          nix run --no-update-lock-file . -- unlock --help
-      - name: Build this checkout in the development shell
-        run: |
-          nix develop --no-update-lock-file ${{ matrix.develop_args }} -c cargo build --locked --release
-          ./target/release/vaultwarden-cli unlock --help
+      - run: ./scripts/check-nix.sh
 
   coverage:
     name: Coverage (Tarpaulin)
+    permissions:
+      contents: read
+      pull-requests: write
     runs-on: ubuntu-latest
     if: github.event_name == 'pull_request'
     continue-on-error: true
@@ -252,7 +311,7 @@ jobs:
   merge-ready:
     name: Merge Ready
     runs-on: ubuntu-latest
-    needs: [check, test, build, Lint, Security, nix]
+    needs: [check, test, build, Lint, Security, macos, nix]
     if: github.event_name == 'pull_request'
     steps:
       - name: Confirm required CI jobs passed
