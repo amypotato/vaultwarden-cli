@@ -5,6 +5,7 @@
 
 use anyhow::{Context, Result};
 use regex::Regex;
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, IsTerminal, Write};
@@ -360,7 +361,7 @@ fn find_cipher_output(
         let Ok(keys) = get_cipher_keys(config, cipher) else {
             continue;
         };
-        if let Ok(output) = decrypt_cipher(cipher, keys)
+        if let Ok(output) = decrypt_cipher(cipher, &keys)
             && predicate(&output)
         {
             return Some(output);
@@ -566,7 +567,7 @@ fn find_cipher_by_uri<'a>(
         .iter()
         .filter(|cipher| matches_filters(cipher))
         .filter(|cipher| match get_cipher_keys(config, cipher) {
-            Ok(keys) => cipher_uri_matches(uri, keys, cipher),
+            Ok(keys) => cipher_uri_matches(uri, &keys, cipher),
             Err(err) => {
                 eprintln!("Warning: No keys for cipher {}: {err}", cipher.id);
                 false
@@ -609,7 +610,7 @@ fn find_cipher_by_name_or_id<'a>(
         let Ok(keys) = get_cipher_keys(config, cipher) else {
             continue;
         };
-        if let Ok(Some(name)) = try_decrypt(keys, cipher.get_name())
+        if let Ok(Some(name)) = try_decrypt(&keys, cipher.get_name())
             && name.to_lowercase() == name_lower
         {
             matching_ciphers.push(cipher);
@@ -629,36 +630,28 @@ async fn decrypt_selected(
     profile: CipherDecryptionProfile,
 ) -> Result<CipherOutput> {
     reprompt::verify(config, cipher).await?;
-    decrypt_cipher_with_profile(cipher, get_cipher_keys(config, cipher)?, profile)
+    let keys = get_cipher_keys(config, cipher)?;
+    decrypt_cipher_with_profile(cipher, &keys, profile)
 }
 
-fn get_cipher_keys<'a>(config: &'a Config, cipher: &Cipher) -> Result<&'a CryptoKeys> {
-    if let Some(keys) = config.get_keys_for_cipher(cipher.organization_id.as_deref()) {
-        Ok(keys)
-    } else {
+fn get_cipher_keys<'a>(config: &'a Config, cipher: &Cipher) -> Result<Cow<'a, CryptoKeys>> {
+    let Some(owner) = config.get_keys_for_cipher(cipher.organization_id.as_deref()) else {
         if let Some(org_id) = &cipher.organization_id {
             anyhow::bail!("Organization key not available for org {org_id}. Try re-logging in.");
         }
         anyhow::bail!("No decryption keys available");
-    }
+    };
+    let Some(key) = &cipher.encrypted_key else {
+        return Ok(Cow::Borrowed(owner));
+    };
+    owner
+        .decrypt_item_key(key)
+        .map(Cow::Owned)
+        .with_context(|| format!("failed to decrypt item key for cipher {}", cipher.id))
 }
 
 fn try_decrypt(keys: &CryptoKeys, encrypted: Option<&str>) -> Result<Option<String>> {
     encrypted.map(|e| keys.decrypt_to_string(e)).transpose()
-}
-
-fn try_decrypt_cipher_subfield(
-    keys: &CryptoKeys,
-    encrypted: Option<&str>,
-    cipher_id: &str,
-    field_name: &str,
-) -> Result<Option<String>> {
-    encrypted
-        .map(|value| {
-            keys.decrypt_to_string(value)
-                .with_context(|| format!("failed to decrypt {field_name} for cipher {cipher_id}"))
-        })
-        .transpose()
 }
 
 #[cfg(test)]
@@ -772,22 +765,6 @@ impl CipherDecryptionProfile {
     }
 }
 
-fn decrypt_optional_cipher_value(
-    keys: &CryptoKeys,
-    encrypted: Option<&str>,
-    inclusion: FieldInclusion,
-    decryption: FieldDecryption,
-) -> Result<Option<String>> {
-    if !inclusion.is_included() {
-        return Ok(None);
-    }
-    if decryption.is_decrypted() {
-        try_decrypt(keys, encrypted)
-    } else {
-        Ok(encrypted.map(|_| String::new()))
-    }
-}
-
 fn decrypt_optional_cipher_subfield(
     keys: &CryptoKeys,
     encrypted: Option<&str>,
@@ -800,7 +777,8 @@ fn decrypt_optional_cipher_subfield(
         return Ok(None);
     }
     if decryption.is_decrypted() {
-        try_decrypt_cipher_subfield(keys, encrypted, cipher_id, field_name)
+        try_decrypt(keys, encrypted)
+            .with_context(|| format!("failed to decrypt {field_name} for cipher {cipher_id}"))
     } else {
         Ok(encrypted.map(|_| String::new()))
     }
@@ -812,29 +790,39 @@ fn decrypt_cipher_with_profile(
     profile: CipherDecryptionProfile,
 ) -> Result<CipherOutput> {
     let name = cipher.get_name().context("Cipher has no name")?;
-    let decrypted_name = keys.decrypt_to_string(name)?;
+    let decrypted_name = keys
+        .decrypt_to_string(name)
+        .with_context(|| format!("failed to decrypt name for cipher {}", cipher.id))?;
 
-    let decrypted_username = decrypt_optional_cipher_value(
+    let decrypted_username = decrypt_optional_cipher_subfield(
         keys,
         cipher.get_username(),
+        &cipher.id,
+        "username",
         profile.username,
         profile.decrypt_present_standard_values,
     )?;
-    let decrypted_password = decrypt_optional_cipher_value(
+    let decrypted_password = decrypt_optional_cipher_subfield(
         keys,
         cipher.get_password(),
+        &cipher.id,
+        "password",
         profile.password,
         profile.decrypt_present_standard_values,
     )?;
-    let decrypted_uri = decrypt_optional_cipher_value(
+    let decrypted_uri = decrypt_optional_cipher_subfield(
         keys,
         cipher.get_uri(),
+        &cipher.id,
+        "URI",
         profile.uri,
         profile.decrypt_present_standard_values,
     )?;
-    let decrypted_notes = decrypt_optional_cipher_value(
+    let decrypted_notes = decrypt_optional_cipher_subfield(
         keys,
         cipher.get_notes(),
+        &cipher.id,
+        "notes",
         profile.notes,
         profile.decrypt_present_standard_values,
     )?;
@@ -1169,7 +1157,7 @@ async fn list_with_json_empty_array(
         let protected = cipher.reprompt == Reprompt::MasterPassword;
         if protected
             && let Some(term) = &search_lower
-            && !try_decrypt(keys, cipher.get_name())?
+            && !try_decrypt(&keys, cipher.get_name())?
                 .is_some_and(|name| name.to_lowercase().contains(term))
         {
             continue;
@@ -1182,7 +1170,7 @@ async fn list_with_json_empty_array(
         } else {
             CipherDecryptionProfile::list_env_names()
         };
-        match decrypt_cipher_with_profile(cipher, keys, profile) {
+        match decrypt_cipher_with_profile(cipher, &keys, profile) {
             Ok(output) => {
                 if let Some(ref term) = search_lower
                     && !output_matches_search(&output, term)
@@ -1331,8 +1319,8 @@ pub async fn get_totp(query: &str, opts: &CommandOptions) -> Result<()> {
             let Ok(keys) = get_cipher_keys(&ctx.config, cipher) else {
                 continue;
             };
-            if cipher_matches_totp_search(cipher, keys, query, &query_lower)
-                && cipher_has_usable_totp(cipher, keys)
+            if cipher_matches_totp_search(cipher, &keys, query, &query_lower)
+                && cipher_has_usable_totp(cipher, &keys)
             {
                 matches.push(cipher);
             }
@@ -1499,7 +1487,7 @@ fn build_interpolation_indexes<'a>(
         let Ok(keys) = get_cipher_keys(config, cipher) else {
             continue;
         };
-        if let Ok(Some(name)) = try_decrypt(keys, cipher.get_name()) {
+        if let Ok(Some(name)) = try_decrypt(&keys, cipher.get_name()) {
             by_id.insert(cipher.id.to_string(), cipher);
             by_name.entry(name.to_lowercase()).or_default().push(cipher);
         }
@@ -1569,7 +1557,7 @@ pub async fn interpolate(
                 let keys = get_cipher_keys(&api_ctx.config, cipher)?;
                 decrypt_cipher_with_profile(
                     cipher,
-                    keys,
+                    &keys,
                     CipherDecryptionProfile::interpolation(&component.to_lowercase()),
                 )
                 .and_then(|item| resolve_component(&item, component))
@@ -2058,7 +2046,7 @@ async fn select_run_outputs(
         reprompt::verify(&ctx.config, cipher).await?;
         let output = get_cipher_keys(&ctx.config, cipher)
             .and_then(|keys| {
-                decrypt_cipher_with_profile(cipher, keys, CipherDecryptionProfile::run_env())
+                decrypt_cipher_with_profile(cipher, &keys, CipherDecryptionProfile::run_env())
             })
             .with_context(|| {
                 format!(
@@ -2739,6 +2727,7 @@ mod tests {
         #[test]
         fn test_cipher_matches_filters_allows_no_filters() -> anyhow::Result<()> {
             let cipher = Cipher {
+                encrypted_key: None,
                 reprompt: crate::models::Reprompt::None,
                 id: CipherId::new("cipher-1".to_string()).map_err(|e| anyhow::anyhow!("{e}"))?,
                 organization_id: Some(
@@ -2768,6 +2757,7 @@ mod tests {
         #[test]
         fn test_cipher_matches_filters_checks_org_and_collection() -> anyhow::Result<()> {
             let cipher = Cipher {
+                encrypted_key: None,
                 reprompt: crate::models::Reprompt::None,
                 id: CipherId::new("cipher-1".to_string()).map_err(|e| anyhow::anyhow!("{e}"))?,
                 organization_id: Some(
@@ -2815,6 +2805,7 @@ mod tests {
         #[test]
         fn test_cipher_matches_filters_rejects_nonmatching_folder() -> anyhow::Result<()> {
             let cipher = Cipher {
+                encrypted_key: None,
                 reprompt: crate::models::Reprompt::None,
                 id: CipherId::new("cipher-1".to_string()).map_err(|e| anyhow::anyhow!("{e}"))?,
                 organization_id: None,
@@ -2975,6 +2966,7 @@ mod tests {
 
         fn create_test_cipher(id: &str, cipher_type: CipherType) -> anyhow::Result<Cipher> {
             Ok(Cipher {
+                encrypted_key: None,
                 reprompt: crate::models::Reprompt::None,
                 id: CipherId::new(id.to_string()).map_err(|e| anyhow::anyhow!("{e}"))?,
                 organization_id: None,
@@ -3225,6 +3217,30 @@ mod tests {
                 )?;
                 assert_eq!(output.ssh_fingerprint.as_deref(), Some("SHA256:abc123"));
             }
+            Ok(())
+        }
+
+        #[test]
+        fn protected_note_body_failure_identifies_the_field_without_exposing_values()
+        -> anyhow::Result<()> {
+            let keys = test_crypto_keys();
+            let mut cipher = create_named_test_cipher("note-1", CipherType::SecureNote, &keys)?;
+            cipher.reprompt = Reprompt::MasterPassword;
+            let other_keys = CryptoKeys::from_key_bytes([1; 32], [2; 32]);
+            cipher.notes = Some(encrypt_for_decrypt_cipher_test(
+                "private text",
+                &other_keys,
+            )?);
+
+            let error = decrypt_cipher(&cipher, &keys)
+                .err()
+                .context("accepted unauthenticated note body")?;
+            let message = format!("{error:#}");
+            assert!(message.contains("failed to decrypt notes for cipher note-1"));
+            assert!(message.contains("MAC verification failed"));
+            assert!(!message.contains("Test Item"));
+            assert!(!message.contains("private text"));
+            assert!(!message.contains(cipher.get_notes().context("missing notes")?));
             Ok(())
         }
 
@@ -3517,6 +3533,7 @@ mod tests {
                 )?;
 
             let ciphers = vec![Cipher {
+                encrypted_key: None,
                 reprompt: crate::models::Reprompt::None,
                 id: CipherId::new("cipher-1".to_string()).map_err(|e| anyhow::anyhow!("{e}"))?,
                 organization_id: None,
@@ -3560,6 +3577,7 @@ mod tests {
                 )?;
 
             let ciphers = vec![Cipher {
+                encrypted_key: None,
                 reprompt: crate::models::Reprompt::None,
                 id: CipherId::new("cipher-1".to_string()).map_err(|e| anyhow::anyhow!("{e}"))?,
                 organization_id: None,
@@ -6163,6 +6181,7 @@ mod tests {
 
         fn create_minimal_cipher(org_id: Option<&str>) -> anyhow::Result<Cipher> {
             Ok(Cipher {
+                encrypted_key: None,
                 reprompt: crate::models::Reprompt::None,
                 id: CipherId::new("test".to_string()).map_err(|e| anyhow::anyhow!("{e}"))?,
                 organization_id: org_id
@@ -7038,6 +7057,7 @@ mod tests {
 
         fn minimal_cipher(id: &str) -> anyhow::Result<Cipher> {
             Ok(Cipher {
+                encrypted_key: None,
                 reprompt: crate::models::Reprompt::None,
                 id: CipherId::new(id.to_string()).map_err(|e| anyhow::anyhow!("{e}"))?,
                 organization_id: None,
@@ -7093,6 +7113,7 @@ mod tests {
             };
 
             let cipher = Cipher {
+                encrypted_key: None,
                 reprompt: crate::models::Reprompt::None,
                 id: CipherId::new("test-id".to_string()).map_err(|e| anyhow::anyhow!("{e}"))?,
                 name: Some(encrypted_name),
@@ -7162,6 +7183,7 @@ mod tests {
 
         fn cipher_with_login_uris(keys: &CryptoKeys, uris: &[&str]) -> anyhow::Result<Cipher> {
             Ok(Cipher {
+                encrypted_key: None,
                 reprompt: crate::models::Reprompt::None,
                 id: CipherId::new("cipher-1".to_string()).map_err(|e| anyhow::anyhow!("{e}"))?,
                 organization_id: None,
@@ -7202,6 +7224,7 @@ mod tests {
         fn returns_false_when_no_uris_present() -> anyhow::Result<()> {
             let keys = keys();
             let cipher = Cipher {
+                encrypted_key: None,
                 reprompt: crate::models::Reprompt::None,
                 id: CipherId::new("cipher-1".to_string()).map_err(|e| anyhow::anyhow!("{e}"))?,
                 organization_id: None,
@@ -7293,6 +7316,7 @@ mod tests {
 
         fn login_cipher_with_uri(id: &str, uri: &str, keys: &CryptoKeys) -> anyhow::Result<Cipher> {
             Ok(Cipher {
+                encrypted_key: None,
                 reprompt: crate::models::Reprompt::None,
                 id: CipherId::new(id.to_string()).map_err(|e| anyhow::anyhow!("{e}"))?,
                 organization_id: None,

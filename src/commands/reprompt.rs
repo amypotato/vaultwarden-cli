@@ -19,7 +19,8 @@ pub(super) async fn verify(config: &Config, cipher: &Cipher) -> Result<()> {
         "Protected item requires an interactive terminal for re-prompt"
     );
     let name = get_cipher_keys(config, cipher)?
-        .decrypt_to_string(cipher.get_name().context("Cipher has no name")?)?;
+        .decrypt_to_string(cipher.get_name().context("Cipher has no name")?)
+        .context("Failed to decrypt item name for re-prompt")?;
     // Only the auth snapshot crosses into the blocking prompt. Never hold the
     // session lock while waiting for user interaction.
     let snapshot = SessionStore::acquire(config).await?.current_login(config)?;

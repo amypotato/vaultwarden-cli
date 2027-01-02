@@ -148,6 +148,7 @@ fn fixture_ciphers(count: usize) -> Result<Vec<Cipher>, String> {
         .map(|i| -> Result<Cipher, String> {
             Ok(Cipher {
                 id: CipherId::new(format!("cipher-{i:04}"))?,
+                encrypted_key: None,
                 reprompt: vaultwarden_cli::models::Reprompt::None,
                 organization_id: Some(OrgId::new(format!("org-{}", i % 4))?),
                 deleted_date: None,

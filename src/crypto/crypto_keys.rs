@@ -1,10 +1,11 @@
 //! `CryptoKeys` — the final symmetric‑key type in the derivation pipeline.
 //!
 //! A `CryptoKeys` holds 32 bytes of encryption key and 32 bytes of MAC key.
-//! It can only be obtained through one of two paths:
+//! It can be obtained through these paths:
 //!
 //! 1. `StretchedKeys::decrypt_symmetric_key` (the normal login flow).
 //! 2. `CryptoKeys::decrypt_org_key` via a `PrivateKey` (org key flow).
+//! 3. `CryptoKeys::decrypt_item_key` via the user or organization key.
 //!
 //! Once obtained, callers can decrypt data or decrypt their RSA private key.
 
@@ -75,6 +76,17 @@ impl CryptoKeys {
     }
 
     // ── Decryption operations ───────────────────────────────────────────
+
+    /// Item keys always require authentication, even when legacy fields
+    /// without a MAC are explicitly allowed.
+    pub(crate) fn decrypt_item_key(&self, encrypted: &str) -> Result<Self> {
+        anyhow::ensure!(
+            encrypted.split('|').count() == 3,
+            "Expected an authenticated item key"
+        );
+        let raw = Zeroizing::new(self.decrypt(encrypted)?);
+        Self::from_symmetric_key(&raw)
+    }
 
     /// Decrypt the user's RSA private key using this symmetric key.
     ///

@@ -546,6 +546,8 @@ impl<'de> Deserialize<'de> for Reprompt {
 #[derive(Debug, Clone)]
 pub struct Cipher {
     pub id: CipherId,
+    /// Optional per-item key encrypted with the user or organization key.
+    pub encrypted_key: Option<String>,
     pub reprompt: Reprompt,
     pub organization_id: Option<OrgId>,
     pub deleted_date: Option<String>,
@@ -569,6 +571,8 @@ impl<'de> Deserialize<'de> for Cipher {
     {
         #[derive(Deserialize)]
         struct CipherHelper {
+            #[serde(rename = "key", alias = "Key")]
+            encrypted_key: Option<String>,
             #[serde(default, alias = "Reprompt")]
             reprompt: Reprompt,
             #[serde(alias = "Id", alias = "id")]
@@ -639,6 +643,7 @@ impl<'de> Deserialize<'de> for Cipher {
         });
         Ok(Self {
             id: h.id,
+            encrypted_key: h.encrypted_key,
             reprompt: h.reprompt,
             organization_id: h.organization_id,
             deleted_date: h.deleted_date,
@@ -1293,6 +1298,7 @@ mod tests {
 
         fn create_test_cipher() -> anyhow::Result<Cipher> {
             Ok(Cipher {
+                encrypted_key: None,
                 reprompt: crate::models::Reprompt::None,
                 id: CipherId::new("test-id".to_string()).map_err(|e| anyhow::anyhow!("{e}"))?,
                 organization_id: None,
@@ -1321,6 +1327,7 @@ mod tests {
 
         fn create_cipher_with_nested_data() -> anyhow::Result<Cipher> {
             Ok(Cipher {
+                encrypted_key: None,
                 reprompt: crate::models::Reprompt::None,
                 id: CipherId::new("test-id".to_string()).map_err(|e| anyhow::anyhow!("{e}"))?,
                 organization_id: None,
@@ -1391,6 +1398,7 @@ mod tests {
         #[test]
         fn test_get_name_none() -> anyhow::Result<()> {
             let cipher = Cipher {
+                encrypted_key: None,
                 reprompt: crate::models::Reprompt::None,
                 id: CipherId::new("test".to_string()).map_err(|e| anyhow::anyhow!("{e}"))?,
                 organization_id: None,
@@ -1457,6 +1465,7 @@ mod tests {
         #[test]
         fn test_get_uri_from_nested_uris_array() -> anyhow::Result<()> {
             let cipher = Cipher {
+                encrypted_key: None,
                 reprompt: crate::models::Reprompt::None,
                 id: CipherId::new("test".to_string()).map_err(|e| anyhow::anyhow!("{e}"))?,
                 organization_id: None,
