@@ -4,13 +4,12 @@ on:
   workflow_dispatch:
   push:
     branches: [main, master]
-    tags: ['v[0-9]+.[0-9]+.[0-9]+']
   pull_request:
     branches: [main, master]
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   RUST_BACKTRACE: 1
@@ -30,15 +29,7 @@ jobs:
       - name: Install native dependencies
         run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
       - uses: dtolnay/rust-toolchain@stable
-      - name: Check release tag against Cargo.toml
-        if: github.ref_type == 'tag'
-        run: |
-          version=$(cargo metadata --locked --no-deps --format-version 1 |
-            jq -er '.packages[] | select(.name == "vaultwarden-cli") | .version')
-          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
-            echo "::error::Release tag must match Cargo.toml (expected v$version)"
-            exit 1
-          fi
+      - run: ./scripts/test-release-ci.sh
       - run: cargo check --locked
 
   test:
@@ -266,12 +257,3 @@ jobs:
     steps:
       - name: Confirm required CI jobs passed
         run: echo "Required CI jobs passed."
-
-  release:
-    name: Release
-    needs: [check, test, build, Lint, Security, nix]
-    if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
-    permissions:
-      contents: write
-      pull-requests: write
-    uses: ./.github/workflows/release.yml

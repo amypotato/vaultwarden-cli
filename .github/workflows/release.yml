@@ -1,7 +1,12 @@
 name: Release
 
 on:
-  workflow_call:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -12,7 +17,37 @@ env:
   CLICOLOR: 1
 
 jobs:
+  verify:
+    name: Verify release commit
+    if: github.event.deleted == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check release tag against Cargo.toml
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 |
+            jq -er '.packages[] | select(.name == "vaultwarden-cli") | .version')
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Release tag must match Cargo.toml (expected v$version)"
+            exit 1
+          fi
+      - name: Require successful default-branch checks for this commit
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/check-release-ci.sh
+
   Build:
+    needs: verify
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -122,6 +157,7 @@ jobs:
           retention-days: 7
 
   SBOM:
+    needs: verify
     name: Generate SBOM
     runs-on: ubuntu-latest
     steps:

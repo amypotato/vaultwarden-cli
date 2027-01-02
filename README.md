@@ -140,8 +140,10 @@ session active.
 
 Update the package version in `Cargo.toml` and `Cargo.lock` and land the commit
 on the default branch. Tag that commit with the matching `vMAJOR.MINOR.PATCH`
-version and push the tag. A tag push starts its own CI run, so later pushes to
-`main` won't cancel the release.
+version and push the tag. Only the Release workflow runs for a tag. It waits
+for successful CI and CodeQL push runs on that exact default-branch commit.
+You can push the branch and tag together. If a check fails, fix or rerun the
+branch check before retrying the release.
 
 Once the required checks pass, GitHub Actions builds the seven release archives
 with the locked dependencies and publishes them with checksums and SBOMs.
