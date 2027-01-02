@@ -136,12 +136,26 @@ session active.
 
 ## Development
 
+### Continuous integration
+
+Routine CI uses one Apple Silicon runner for Swift CodeQL, Rust tests, a
+native launch, Intel cross-compilation and Nix checks. The Intel build is
+checked for its architecture and minimum macOS version. Weekly CI adds a
+native Intel run and tests Rust beta on Apple Silicon. Releases build and
+launch both macOS binaries on their respective architectures.
+
+Markdown-only changes to the README or docs skip macOS. Changes limited to
+the Nix release pin and optional documentation check the pinned binaries
+on Linux and Apple Silicon without rebuilding the CLI in the Nix shell.
+Manual CI runs always select the full set of routine checks.
+
 ### Publishing a release
 
 Update the package version in `Cargo.toml` and `Cargo.lock` and land the commit
 on the default branch. Tag that commit with the matching `vMAJOR.MINOR.PATCH`
 version and push the tag. Only the Release workflow runs for a tag. It waits
-for successful CI and CodeQL push runs on that exact default-branch commit.
+for successful full CI and CodeQL push runs on that exact default-branch
+commit. Documentation and pin-only runs do not qualify for release.
 You can push the branch and tag together. If a check fails, fix or rerun the
 branch check before retrying the release.
 

@@ -18,10 +18,14 @@ for ((attempt = 1; attempt <= 90; attempt++)); do
         | max_by(.run_number)
         | if . == null then "missing"
           elif .status != "completed" then "pending"
+          elif .conclusion == "success" then "success:\(.id)"
           else .conclusion end')
     echo "$workflow ($GITHUB_SHA): $result"
     case "$result" in
-      success) ;;
+      success:*)
+        if [[ $workflow == ci.yml ]]; then
+          ci_run=${result#success:}
+        fi ;;
       pending) ready=false ;;
       missing)
         if ((attempt >= 5)); then
@@ -33,6 +37,12 @@ for ((attempt = 1; attempt <= 90; attempt++)); do
     esac
   done
   if [[ $ready == true ]]; then
+    # Documentation and pin-only runs can pass without running the build suite.
+    if ! gh api "repos/$GITHUB_REPOSITORY/actions/runs/$ci_run/jobs?per_page=100" |
+      jq -e 'any(.jobs[]; .name == "macOS (Apple Silicon)" and .conclusion == "success")' >/dev/null; then
+      echo "::error::Release requires full CI including macOS tests and Swift CodeQL"
+      exit 1
+    fi
     exit 0
   fi
   sleep 30

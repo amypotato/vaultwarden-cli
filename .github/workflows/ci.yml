@@ -22,7 +22,37 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    name: Select checks
+    runs-on: ubuntu-latest
+    outputs:
+      scope: ${{ steps.select.outputs.scope }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: ./scripts/test-ci-scope.sh
+      - run: ./scripts/test-release-ci.sh
+      - id: select
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          scope=$(./scripts/ci-scope.sh)
+          echo "scope=$scope" >> "$GITHUB_OUTPUT"
+          echo "Selected checks: $scope"
+          if [[ $scope != full ]] && ! git diff --quiet "$BASE_SHA" HEAD -- README.md; then
+            echo "check_readme=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Check the documented minimum Rust version
+        if: steps.select.outputs.check_readme == 'true'
+        run: |
+          sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
+          cargo test --locked --test msrv_docs
+
   check:
+    needs: changes
+    if: needs.changes.outputs.scope == 'full'
     name: Check
     runs-on: ubuntu-latest
     steps:
@@ -30,10 +60,11 @@ jobs:
       - name: Install native dependencies
         run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
       - uses: dtolnay/rust-toolchain@stable
-      - run: ./scripts/test-release-ci.sh
       - run: cargo check --locked
 
   test:
+    needs: changes
+    if: needs.changes.outputs.scope == 'full'
     name: Test
     strategy:
       matrix:
@@ -61,6 +92,8 @@ jobs:
         run: cargo test --workspace --no-default-features
 
   build:
+    needs: changes
+    if: needs.changes.outputs.scope == 'full'
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -98,6 +131,8 @@ jobs:
         run: cargo build --target ${{ matrix.target }}
 
   macos:
+    needs: changes
+    if: needs.changes.outputs.scope == 'full'
     name: macOS (Apple Silicon)
     runs-on: macos-26
     permissions:
@@ -179,6 +214,8 @@ jobs:
       - run: ./scripts/check-nix.sh --inputs-from . --override-input nixpkgs nixpkgs-intel
 
   nix:
+    needs: changes
+    if: needs.changes.outputs.scope != 'docs'
     name: Nix (${{ matrix.os }})
     permissions:
       contents: read
@@ -186,7 +223,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm]
+        # Full CI checks Nix on the existing Apple Silicon runner.
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-26]
+        scope: ["${{ needs.changes.outputs.scope }}"]
+        exclude:
+          - os: macos-26
+            scope: full
     steps:
       - uses: actions/checkout@v7
         with:
@@ -196,14 +238,17 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: ./scripts/test-nix-release.sh
       - run: ./scripts/check-nix.sh
+        env:
+          PIN_ONLY: ${{ matrix.scope == 'pin' }}
 
   coverage:
+    needs: changes
     name: Coverage (Tarpaulin)
     permissions:
       contents: read
       pull-requests: write
     runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && needs.changes.outputs.scope == 'full'
     continue-on-error: true
     steps:
       - name: Checkout Repository
@@ -283,6 +328,8 @@ jobs:
           body-path: coverage-comment.md
 
   Lint:
+    needs: changes
+    if: needs.changes.outputs.scope == 'full'
     name: Lint (fmt + clippy)
     runs-on: ubuntu-latest
     steps:
@@ -311,8 +358,29 @@ jobs:
   merge-ready:
     name: Merge Ready
     runs-on: ubuntu-latest
-    needs: [check, test, build, Lint, Security, macos, nix]
-    if: github.event_name == 'pull_request'
+    needs: [changes, check, test, build, Lint, Security, macos, nix]
+    if: always() && github.event_name == 'pull_request'
     steps:
-      - name: Confirm required CI jobs passed
-        run: echo "Required CI jobs passed."
+      - name: Confirm every selected job passed
+        env:
+          JOBS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PYTHON'
+          import json
+          import os
+
+          jobs = json.loads(os.environ["JOBS"])
+          scope = jobs["changes"]["outputs"]["scope"]
+          required = {"changes", "Security"}
+          if scope == "full":
+              required = set(jobs)
+          elif scope == "pin":
+              required.add("nix")
+          elif scope != "docs":
+              raise SystemExit(f"Unknown CI scope {scope!r}")
+
+          for name, job in jobs.items():
+              expected = "success" if name in required else "skipped"
+              if job["result"] != expected:
+                  raise SystemExit(f"{name} was {job['result']}, expected {expected}")
+          PYTHON
